@@ -3,7 +3,7 @@ import Webcam from 'react-webcam';
 import axios from 'axios';
 import { useNavigate } from 'react-router-dom';
 
-const API_BASE = 'http://127.0.0.1:8000/api';
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000/api';
 
 export default function InterviewScreen() {
   const webcamRef = useRef(null);
@@ -41,6 +41,10 @@ export default function InterviewScreen() {
   });
 
   useEffect(() => {
+    if (!localStorage.getItem('token')) {
+      navigate('/login');
+      return;
+    }
     const email = localStorage.getItem('email');
     
     // Fetch profile details (skills and target role)

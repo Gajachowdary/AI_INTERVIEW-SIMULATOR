@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 
-const API_BASE = 'http://127.0.0.1:8000/api';
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000/api';
 
 export default function ResumeUpload() {
   const [file, setFile] = useState(null);
@@ -10,6 +10,13 @@ export default function ResumeUpload() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const navigate = useNavigate();
+
+  useEffect(() => {
+    if (!localStorage.getItem('token')) {
+      navigate('/login');
+    }
+  }, [navigate]);
+
   const [targetRole, setTargetRole] = useState(() => {
     return localStorage.getItem('targetRole') || '';
   });
@@ -71,16 +78,16 @@ export default function ResumeUpload() {
     <div className="flex justify-center items-center" style={{ minHeight: '75vh', padding: '1rem' }}>
       <div className="card text-center w-full animate-fade-in" style={{ 
         maxWidth: '550px',
-        background: 'linear-gradient(135deg, rgba(88, 166, 255, 0.03) 0%, rgba(139, 92, 246, 0.03) 100%)',
+        background: 'var(--card-bg)',
         border: '1px solid var(--border-color)',
-        boxShadow: '0 12px 40px rgba(0, 0, 0, 0.3)',
+        boxShadow: 'var(--shadow-lg)',
         backdropFilter: 'blur(12px)',
         borderRadius: '16px',
         padding: '2.5rem 2rem'
       }}>
         <div style={{ marginBottom: '1.5rem' }}>
           <span style={{ 
-            background: 'linear-gradient(135deg, rgba(88, 166, 255, 0.1) 0%, rgba(139, 92, 246, 0.1) 100%)', 
+            background: 'var(--accent-glow)', 
             color: 'var(--accent-primary)', 
             padding: '0.4rem 1rem', 
             borderRadius: '20px', 
@@ -88,13 +95,14 @@ export default function ResumeUpload() {
             fontWeight: 'bold', 
             letterSpacing: '0.08em',
             textTransform: 'uppercase',
-            display: 'inline-block'
+            display: 'inline-block',
+            border: '1px solid var(--border-subtle)',
           }}>
             Stage 1: Profile Alignment
           </span>
         </div>
 
-        <h2 style={{ fontSize: '1.8rem', fontWeight: '800', marginBottom: '0.5rem', background: 'linear-gradient(90deg, #fff 0%, #cbd5e1 100%)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent' }}>
+        <h2 style={{ fontSize: '1.8rem', fontWeight: '800', marginBottom: '0.5rem', color: 'var(--text-heading)' }}>
           Upload Your Resume
         </h2>
         <p style={{ color: 'var(--text-secondary)', fontSize: '0.925rem', lineHeight: '1.5', margin: '0 0 1.5rem 0' }}>
@@ -102,7 +110,7 @@ export default function ResumeUpload() {
         </p>
         
         <div style={{ margin: '0 0 1.5rem 0', textAlign: 'left' }}>
-          <label style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.08em', color: 'rgba(255,255,255,0.7)', fontWeight: 'bold', marginBottom: '0.5rem', display: 'block' }}>
+          <label style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.08em', color: 'var(--text-secondary)', fontWeight: '700', marginBottom: '0.5rem', display: 'block' }}>
             Target Interview Role / Position
           </label>
           <input 
@@ -113,25 +121,24 @@ export default function ResumeUpload() {
             style={{
               width: '100%',
               padding: '0.75rem 1rem',
-              background: 'rgba(0, 0, 0, 0.4)',
-              border: '1px solid rgba(255, 255, 255, 0.1)',
+              background: 'var(--input-bg)',
+              border: '1px solid var(--input-border)',
               borderRadius: '8px',
-              color: '#fff',
+              color: 'var(--text-primary)',
               fontSize: '0.925rem',
               outline: 'none',
               transition: 'all 0.2s ease',
-              boxShadow: 'inset 0 2px 4px rgba(0,0,0,0.3)'
             }}
-            onFocus={(e) => e.target.style.borderColor = 'var(--accent-primary)'}
-            onBlur={(e) => e.target.style.borderColor = 'rgba(255, 255, 255, 0.1)'}
+            onFocus={(e) => { e.target.style.borderColor = 'var(--accent-primary)'; e.target.style.boxShadow = '0 0 0 3px var(--input-focus-ring)'; }}
+            onBlur={(e) => { e.target.style.borderColor = 'var(--input-border)'; e.target.style.boxShadow = 'none'; }}
           />
         </div>
         
         {error && (
           <div style={{ 
             color: 'var(--error)', 
-            background: 'rgba(248, 81, 73, 0.06)', 
-            border: '1px solid rgba(248, 81, 73, 0.2)', 
+            background: 'var(--error-bg)', 
+            border: '1px solid var(--error-border)', 
             padding: '0.75rem 1rem', 
             borderRadius: '8px', 
             fontSize: '0.875rem',
@@ -151,8 +158,8 @@ export default function ResumeUpload() {
             border: `2px dashed ${dragActive ? 'var(--accent-primary)' : 'var(--border-color)'}`, 
             padding: '2.5rem 1.5rem', 
             borderRadius: '12px',
-            background: dragActive ? 'rgba(88, 166, 255, 0.04)' : 'rgba(0, 0, 0, 0.15)',
-            boxShadow: dragActive ? '0 0 25px rgba(88, 166, 255, 0.1)' : 'inset 0 4px 12px rgba(0, 0, 0, 0.15)',
+            background: dragActive ? 'var(--accent-glow)' : 'var(--bg-secondary)',
+            boxShadow: dragActive ? 'var(--shadow-glow)' : 'var(--shadow-sm)',
             transition: 'all 0.3s ease',
             position: 'relative',
             cursor: 'pointer',
@@ -174,18 +181,18 @@ export default function ResumeUpload() {
             }}
           />
           
-          <div className="flex-col items-center justify-center gap-2" style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.75rem' }}>
             <div style={{
               width: '60px',
               height: '60px',
               borderRadius: '50%',
-              background: 'linear-gradient(135deg, rgba(88, 166, 255, 0.1) 0%, rgba(139, 92, 246, 0.1) 100%)',
+              background: 'var(--accent-glow)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
               color: 'var(--accent-primary)',
               fontSize: '1.75rem',
-              boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
+              boxShadow: 'var(--shadow-sm)',
               marginBottom: '0.5rem'
             }}>
               {file ? '📄' : '📤'}
@@ -193,7 +200,7 @@ export default function ResumeUpload() {
 
             {file ? (
               <>
-                <p style={{ color: '#fff', fontWeight: 'bold', fontSize: '0.95rem', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%', whiteSpace: 'nowrap' }}>
+                <p style={{ color: 'var(--text-heading)', fontWeight: 'bold', fontSize: '0.95rem', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%', whiteSpace: 'nowrap' }}>
                   {file.name}
                 </p>
                 <p style={{ color: 'var(--text-secondary)', fontSize: '0.8rem', margin: 0 }}>
@@ -227,8 +234,7 @@ export default function ResumeUpload() {
             style={{ 
               flex: 2, 
               padding: '0.8rem', 
-              background: 'linear-gradient(135deg, var(--accent-primary) 0%, #7c3aed 100%)',
-              boxShadow: file ? '0 4px 15px rgba(88, 166, 255, 0.2)' : 'none'
+              background: 'var(--accent-gradient)',
             }}
             onClick={handleUpload}
             disabled={loading || !file}
@@ -244,12 +250,6 @@ export default function ResumeUpload() {
           </button>
         </div>
       </div>
-      <style dangerouslySetInnerHTML={{__html: `
-        @keyframes spin {
-          0% { transform: rotate(0deg); }
-          100% { transform: rotate(360deg); }
-        }
-      `}} />
     </div>
   );
 }

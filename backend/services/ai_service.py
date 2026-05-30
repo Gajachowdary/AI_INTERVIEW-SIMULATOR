@@ -534,3 +534,62 @@ def evaluate_answer(question: str, answer: str) -> dict:
     except Exception as e:
         print(f"[AI SERVICE] Failed evaluating answer via API: {e}. Activating offline evaluation analyzer...")
         return evaluate_answer_offline(question, answer)
+
+def analyze_and_score_resume_offline(resume_text: str, target_role: str = "Candidate") -> dict:
+    skills = extract_skills_from_resume_offline(resume_text)
+    word_count = len(resume_text.split())
+    score = 65
+    if word_count > 300:
+        score += 15
+    elif word_count > 150:
+        score += 8
+    
+    rt_upper = resume_text.upper()
+    if "REACT" in rt_upper or "PYTHON" in rt_upper or "JAVASCRIPT" in rt_upper:
+        score += 5
+    if "DOCKER" in rt_upper or "AWS" in rt_upper or "KUBERNETES" in rt_upper:
+        score += 5
+        
+    score = min(score, 95)
+    
+    return {
+        "score": score,
+        "skills": skills,
+        "strengths": [
+            "Includes clean formatting and solid technical skills section.",
+            "Demonstrates relevant development experience and domain tools."
+        ],
+        "gaps": [
+            "Missing concrete business metrics and quantifiable results (e.g. speed gains, costs saved).",
+            "Could expand coverage on software testing paradigms or continuous integrations."
+        ],
+        "improvements": [
+            "Structure your project bullet points using the STAR format (Situation, Task, Action, Result).",
+            "Incorporate automated unit testing coverage stats or CI/CD integrations you led."
+        ]
+    }
+
+def analyze_and_score_resume(resume_text: str, target_role: str = "Software Engineer") -> dict:
+    prompt = f"""
+    You are an expert senior technical recruiter and career coach.
+    Critically analyze the candidate's resume for the target role of "{target_role}".
+    
+    Resume Text:
+    {resume_text}
+    
+    Provide a comprehensive, high-quality professional audit of this resume. Your response MUST be a JSON object with the following fields:
+    1. "score": An integer from 1 to 100 evaluating the resume's competitiveness, tech stack depth, projects descriptions, and grammar. Be objective and realistic.
+    2. "skills": A concise list of key technical skills and a brief professional summary under 120 words total.
+    3. "strengths": A JSON array of 2-3 key strengths or highlights found in the resume.
+    4. "gaps": A JSON array of 2-3 noticeable gaps or missing skills/parameters.
+    5. "improvements": A JSON array of 2-3 actionable, concrete changes to improve the resume score.
+    
+    Ensure the output is valid, parsable JSON matching this schema exactly.
+    """
+    try:
+        res_json = call_ai_with_full_fallback(prompt, is_json=True)
+        return json.loads(res_json)
+    except Exception as e:
+        print(f"[AI SERVICE] Failed evaluating resume via API: {e}. Activating offline resume evaluator...")
+        return analyze_and_score_resume_offline(resume_text, target_role)
+

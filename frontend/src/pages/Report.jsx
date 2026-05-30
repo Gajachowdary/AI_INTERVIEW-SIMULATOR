@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 
-const API_BASE = 'http://127.0.0.1:8000/api';
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000/api';
 
 const formatStarText = (text) => {
   if (!text) return '';
@@ -88,6 +88,10 @@ export default function Report() {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    if (!localStorage.getItem('token')) {
+      navigate('/login');
+      return;
+    }
     const fetchReport = async () => {
       try {
         setLoading(true);

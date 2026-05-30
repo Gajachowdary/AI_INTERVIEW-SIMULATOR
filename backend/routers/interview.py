@@ -6,7 +6,7 @@ import fitz # PyMuPDF
 import docx
 from io import BytesIO
 from database import db
-from services.ai_service import generate_initial_question, generate_followup_question, evaluate_answer, extract_skills_from_resume
+from services.ai_service import generate_initial_question, generate_followup_question, evaluate_answer, extract_skills_from_resume, analyze_and_score_resume
 from services.audio_face_service import text_to_speech, speech_to_text, analyze_face
 # pyrefly: ignore [missing-import]
 from fastapi.responses import Response
@@ -51,15 +51,30 @@ async def upload_resume(file: UploadFile = File(...), email: str = Form(...), ta
         except Exception:
             text = content.decode("latin-1", errors="ignore")
     
-    # Use AI service to extract accurate skills
-    skills = extract_skills_from_resume(text)
+    # Use AI service to analyze and score resume
+    role_str = target_role or "Software Engineer"
+    analysis = analyze_and_score_resume(text, role_str)
     
-    update_data = {"resume_text": text, "skills": skills}
+    update_data = {
+        "resume_text": text, 
+        "skills": analysis.get("skills", "None parsed yet"),
+        "resume_score": analysis.get("score", 70),
+        "resume_feedback": {
+            "strengths": analysis.get("strengths", []),
+            "gaps": analysis.get("gaps", []),
+            "improvements": analysis.get("improvements", [])
+        }
+    }
     if target_role:
         update_data["target_role"] = target_role
         
     db.users.update_one({"email": email}, {"$set": update_data}, upsert=True)
-    return {"message": "Resume processed successfully", "skills": skills}
+    return {
+        "message": "Resume processed successfully", 
+        "skills": update_data["skills"],
+        "resume_score": update_data["resume_score"],
+        "resume_feedback": update_data["resume_feedback"]
+    }
 
 @router.post("/generate-question")
 def get_question(req: QuestionRequest):
@@ -225,6 +240,30 @@ def get_reports(email: str):
         reports.append(r)
     return reports
 
+class ProfileUpdateRequest(BaseModel):
+    email: str
+    name: str
+    target_role: str
+
+@router.post("/update-profile")
+def update_profile(req: ProfileUpdateRequest):
+    user = db.users.find_one({"email": req.email})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    db.users.update_one(
+        {"email": req.email},
+        {"$set": {"name": req.name, "target_role": req.target_role}}
+    )
+    
+    # Also update any reports where name/target_role is stored denormalized
+    db.reports.update_many(
+        {"email": req.email},
+        {"$set": {"name": req.name, "target_role": req.target_role}}
+    )
+    
+    return {"message": "Profile updated successfully"}
+
 @router.get("/profile")
 def get_profile(email: str):
     user = db.users.find_one({"email": email})
@@ -234,5 +273,7 @@ def get_profile(email: str):
         "name": user.get("name", "Student"),
         "email": user.get("email"),
         "target_role": user.get("target_role", "Candidate"),
-        "skills": user.get("skills", "None parsed yet")
+        "skills": user.get("skills", "None parsed yet"),
+        "resume_score": user.get("resume_score"),
+        "resume_feedback": user.get("resume_feedback")
     }

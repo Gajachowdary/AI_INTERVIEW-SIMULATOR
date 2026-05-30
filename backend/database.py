@@ -1,7 +1,6 @@
 # pyrefly: ignore [missing-import]
 from pymongo import MongoClient, errors
 import os
-import sys
 # pyrefly: ignore [missing-import]
 from dotenv import load_dotenv
 
@@ -17,8 +16,9 @@ try:
     client.admin.command('ping')
     print("[SUCCESS] Successfully connected to MongoDB.")
 except errors.ServerSelectionTimeoutError as err:
-    print(f"[ERROR] Failed to connect to MongoDB: {err}")
-    print("Please make sure MongoDB is installed and running on your machine.")
-    sys.exit(1)
+    print(f"[WARNING] Could not connect to MongoDB on startup: {err}")
+    print("The server will start, but database operations may fail.")
+    # Still create the client - it will retry on actual operations
+    client = MongoClient(MONGO_URI)
 
 db = client.ai_interview_db
