@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { useTheme } from '../context/ThemeContext';
+import ResumeFoundModal from '../components/ResumeFoundModal';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000/api';
 
@@ -13,6 +14,7 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [expandedReportId, setExpandedReportId] = useState(null);
+  const [showResumeModal, setShowResumeModal] = useState(false);
 
   const [numQuestions, setNumQuestions] = useState(() => {
     return localStorage.getItem('numQuestions') || '5';
@@ -484,7 +486,11 @@ export default function Dashboard() {
                 localStorage.setItem('numQuestions', numQuestions);
                 localStorage.setItem('difficulty', difficulty);
                 localStorage.setItem('tone', tone);
-                navigate('/upload');
+                if (profile && (profile.skills && profile.skills !== "None parsed yet" && profile.resume_score)) {
+                  setShowResumeModal(true);
+                } else {
+                  navigate('/upload');
+                }
               }}
               style={{ 
                 padding: '0.85rem', 
@@ -617,8 +623,17 @@ export default function Dashboard() {
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
                         <div>
-                          <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: '700', color: 'var(--text-heading)' }}>
+                          <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: '700', color: 'var(--text-heading)', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                             Mock Audit: {report.target_role}
+                            {report.status === 'TERMINATED' && (
+                              <span style={{ 
+                                fontSize: '0.65rem', color: 'var(--danger-color, #ef4444)', 
+                                border: '1px solid var(--danger-color, #ef4444)', padding: '0.15rem 0.4rem', 
+                                borderRadius: '4px', textTransform: 'uppercase', letterSpacing: '0.05em' 
+                              }}>
+                                Terminated
+                              </span>
+                            )}
                           </h3>
                           <span style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)', display: 'block', marginTop: '0.15rem' }}>
                             📅 {new Date(report.timestamp).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })} at {new Date(report.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
@@ -635,7 +650,7 @@ export default function Dashboard() {
                             color: scoreStyle.color,
                             border: `1px solid ${scoreStyle.border}`,
                           }}>
-                            Score: {report.overall_score}/10
+                            {report.status === 'TERMINATED' ? 'Partial Score' : 'Score'}: {report.overall_score ?? 'N/A'}/10
                           </div>
                           <button 
                             className="btn btn-outline" 
@@ -748,6 +763,14 @@ export default function Dashboard() {
           </div>
         </div>
       </div>
+
+      {showResumeModal && (
+        <ResumeFoundModal 
+          profile={profile} 
+          onClose={() => setShowResumeModal(false)}
+          onContinue={() => navigate('/interview')}
+        />
+      )}
     </div>
   );
 }

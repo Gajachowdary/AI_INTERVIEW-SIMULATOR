@@ -1,28 +1,29 @@
-import { BrowserRouter as Router, Routes, Route, Link, useNavigate, useLocation } from 'react-router-dom';
-import { useState, useEffect, useRef } from 'react';
+import { Routes, Route, Link, useNavigate, useLocation } from 'react-router-dom';
+import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useTheme } from './context/ThemeContext';
-import Home from './pages/Home';
-import LoginSignup from './pages/LoginSignup';
-import Dashboard from './pages/Dashboard';
-import ResumeUpload from './pages/ResumeUpload';
-import InterviewScreen from './pages/InterviewScreen';
-import Report from './pages/Report';
-import Stats from './pages/Stats';
-import Profile from './pages/Profile';
-import FeedbackHistory from './pages/FeedbackHistory';
+
+// Lazy-loaded pages for route-level code splitting
+const Home = lazy(() => import('./pages/Home'));
+const LoginSignup = lazy(() => import('./pages/LoginSignup'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const ResumeUpload = lazy(() => import('./pages/ResumeUpload'));
+const InterviewScreen = lazy(() => import('./pages/InterviewScreen'));
+const Report = lazy(() => import('./pages/Report'));
+const Stats = lazy(() => import('./pages/Stats'));
+const Profile = lazy(() => import('./pages/Profile'));
+const FeedbackHistory = lazy(() => import('./pages/FeedbackHistory'));
 import './index.css';
+
+import { useLock } from './context/LockContext';
 
 function Navbar() {
   const { theme, toggleTheme } = useTheme();
+  const { isInterviewLocked, lockInterview, unlockInterview } = useLock();
   const navigate = useNavigate();
   const location = useLocation();
   const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const dropdownRef = useRef(null);
-
-  const token = localStorage.getItem('token');
-  const email = localStorage.getItem('email') || '';
-  const name = localStorage.getItem('userName') || email.split('@')[0] || 'User';
-  const initial = name.charAt(0).toUpperCase();
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -35,37 +36,93 @@ function Navbar() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const handleLogout = () => {
+  const handleLogout = (e) => {
+    if (isInterviewLocked) {
+      e.preventDefault();
+      return;
+    }
     localStorage.removeItem('token');
     localStorage.removeItem('email');
     localStorage.removeItem('userName');
-    setDropdownOpen(false);
     navigate('/');
   };
 
+  const handleNavClick = (e, targetPath) => {
+    if (isInterviewLocked) {
+      e.preventDefault();
+      return;
+    }
+    setDropdownOpen(false);
+    setMobileMenuOpen(false);
+    if (targetPath) {
+      navigate(targetPath);
+    }
+  };
+
+  const localToken = localStorage.getItem('token');
+  const localEmail = localStorage.getItem('email');
+  const localName = localStorage.getItem('userName') || (localEmail ? localEmail.split('@')[0] : '');
+
+  const isAuthenticated = !!localToken;
+  const name = localName;
+  const email = localEmail || '';
+  const initial = name ? name.charAt(0).toUpperCase() : '';
+
+  const lockProps = isInterviewLocked
+    ? {
+        style: { opacity: 0.5, cursor: 'not-allowed', textDecoration: 'none' },
+        title: 'Finish or Exit the interview to access this page.',
+      }
+    : {};
+
+  const NavItem = ({ to, icon, label, className }) => (
+    <Link
+      to={to}
+      className={className}
+      onClick={(e) => handleNavClick(e)}
+      {...lockProps}
+    >
+      {icon} {label} {isInterviewLocked && '🔒'}
+    </Link>
+  );
+
+  const DropdownBtn = ({ to, icon, label, isDanger }) => (
+    <button
+      className={`dropdown-item ${isDanger ? 'dropdown-item-danger' : ''}`}
+      onClick={(e) => isDanger ? handleLogout(e) : handleNavClick(e, to)}
+      {...lockProps}
+    >
+      <span className="dropdown-item-icon">{icon}</span>
+      {label} {isInterviewLocked && <span style={{ marginLeft: 'auto' }}>🔒</span>}
+    </button>
+  );
+
   return (
     <nav className="navbar">
-      <Link to="/" className="nav-brand">
+      <Link to="/" className="nav-brand" onClick={(e) => { if (isInterviewLocked) e.preventDefault(); }}>
         ✦ AI Coach
       </Link>
 
       <div className="nav-links">
         {/* Inline Navigation Items (when logged in) */}
-        {token && (
-          <div className="navbar-menu-items">
-            <Link to="/dashboard" className={`nav-item ${location.pathname === '/dashboard' ? 'active' : ''}`}>
-              📊 Dashboard
-            </Link>
-            <Link to="/stats" className={`nav-item ${location.pathname === '/stats' ? 'active' : ''}`}>
-              📈 Stats
-            </Link>
-            <Link to="/feedback" className={`nav-item ${location.pathname === '/feedback' ? 'active' : ''}`}>
-              📋 Feedback
-            </Link>
-            <Link to="/profile" className={`nav-item ${location.pathname === '/profile' ? 'active' : ''}`}>
-              👤 Profile
-            </Link>
+        {isAuthenticated && (
+          <div className={`navbar-menu-items${mobileMenuOpen ? ' open' : ''}`}>
+            <NavItem to="/dashboard" icon="📊" label="Dashboard" className={`nav-item ${location.pathname === '/dashboard' ? 'active' : ''}`} />
+            <NavItem to="/stats" icon="📈" label="Stats" className={`nav-item ${location.pathname === '/stats' ? 'active' : ''}`} />
+            <NavItem to="/feedback" icon="📋" label="Feedback" className={`nav-item ${location.pathname === '/feedback' ? 'active' : ''}`} />
+            <NavItem to="/profile" icon="👤" label="Profile" className={`nav-item ${location.pathname === '/profile' ? 'active' : ''}`} />
           </div>
+        )}
+
+        {/* Hamburger Menu Button (mobile only) */}
+        {isAuthenticated && (
+          <button
+            className="hamburger-btn"
+            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+            aria-label="Toggle navigation menu"
+          >
+            {mobileMenuOpen ? '✕' : '☰'}
+          </button>
         )}
 
         {/* Theme Toggle */}
@@ -97,7 +154,7 @@ function Navbar() {
         </button>
 
         {/* User Profile & Dropdown (logged in) */}
-        {token ? (
+        {isAuthenticated ? (
           <div ref={dropdownRef} style={{ position: 'relative' }}>
             <button
               className="user-profile-btn"
@@ -117,82 +174,16 @@ function Navbar() {
                   <div className="dropdown-header-email">{email}</div>
                 </div>
 
-                <button
-                  className="dropdown-item"
-                  onClick={() => {
-                    setDropdownOpen(false);
-                    navigate('/');
-                  }}
-                >
-                  <span className="dropdown-item-icon">🏠</span>
-                  Home
-                </button>
-
-                <button
-                  className="dropdown-item"
-                  onClick={() => {
-                    setDropdownOpen(false);
-                    navigate('/dashboard');
-                  }}
-                >
-                  <span className="dropdown-item-icon">📊</span>
-                  Dashboard
-                </button>
-
-                <button
-                  className="dropdown-item"
-                  onClick={() => {
-                    setDropdownOpen(false);
-                    navigate('/stats');
-                  }}
-                >
-                  <span className="dropdown-item-icon">📈</span>
-                  Interview Stats
-                </button>
-
-                <button
-                  className="dropdown-item"
-                  onClick={() => {
-                    setDropdownOpen(false);
-                    navigate('/feedback');
-                  }}
-                >
-                  <span className="dropdown-item-icon">📋</span>
-                  Feedback History
-                </button>
-
-                <button
-                  className="dropdown-item"
-                  onClick={() => {
-                    setDropdownOpen(false);
-                    navigate('/profile');
-                  }}
-                >
-                  <span className="dropdown-item-icon">👤</span>
-                  Personal Info
-                </button>
-
-                <button
-                  className="dropdown-item"
-                  onClick={() => {
-                    setDropdownOpen(false);
-                    navigate('/upload');
-                  }}
-                >
-                  <span className="dropdown-item-icon">📄</span>
-                  Upload Resume
-                </button>
+                <DropdownBtn to="/" icon="🏠" label="Home" />
+                <DropdownBtn to="/dashboard" icon="📊" label="Dashboard" />
+                <DropdownBtn to="/stats" icon="📈" label="Interview Stats" />
+                <DropdownBtn to="/feedback" icon="📋" label="Feedback History" />
+                <DropdownBtn to="/profile" icon="👤" label="Personal Info" />
+                <DropdownBtn to="/upload" icon="📄" label="Upload Resume" />
 
                 <div className="dropdown-divider" />
 
-                <button
-                  className="dropdown-item dropdown-item-danger"
-                  onClick={handleLogout}
-                  id="logout-button"
-                >
-                  <span className="dropdown-item-icon">⏻</span>
-                  Log Out
-                </button>
+                <DropdownBtn to="/" icon="⏻" label="Log Out" isDanger={true} />
               </div>
             )}
           </div>
@@ -218,24 +209,31 @@ function Navbar() {
 
 function App() {
   return (
-    <Router>
       <div className="app-container">
         <Navbar />
         <main className="container animate-fade-in">
-          <Routes>
-            <Route path="/" element={<Home />} />
-            <Route path="/login" element={<LoginSignup />} />
-            <Route path="/dashboard" element={<Dashboard />} />
-            <Route path="/upload" element={<ResumeUpload />} />
-            <Route path="/interview" element={<InterviewScreen />} />
-            <Route path="/report" element={<Report />} />
-            <Route path="/stats" element={<Stats />} />
-            <Route path="/profile" element={<Profile />} />
-            <Route path="/feedback" element={<FeedbackHistory />} />
-          </Routes>
+          <Suspense fallback={
+            <div style={{ minHeight: '60vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '1rem' }}>
+                <div style={{ width: '40px', height: '40px', border: '3px solid var(--accent-primary)', borderTopColor: 'transparent', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }}></div>
+                <span style={{ color: 'var(--accent-primary)', fontSize: '0.95rem', fontWeight: '600' }}>Loading...</span>
+              </div>
+            </div>
+          }>
+            <Routes>
+              <Route path="/" element={<Home />} />
+              <Route path="/login" element={<LoginSignup />} />
+              <Route path="/dashboard" element={<Dashboard />} />
+              <Route path="/upload" element={<ResumeUpload />} />
+              <Route path="/interview" element={<InterviewScreen />} />
+              <Route path="/report" element={<Report />} />
+              <Route path="/stats" element={<Stats />} />
+              <Route path="/profile" element={<Profile />} />
+              <Route path="/feedback" element={<FeedbackHistory />} />
+            </Routes>
+          </Suspense>
         </main>
       </div>
-    </Router>
   );
 }
 

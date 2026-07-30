@@ -1,511 +1,893 @@
-import React, { useState, useRef, useEffect } from 'react';
+/**
+ * InterviewScreen.jsx — Real Human Interview Experience
+ *
+ * Automatic conversation loop:
+ *   greeting → speaking → listening (auto) → transcribing
+ *   → thinking → reacting → speaking → … → closing → /report
+ *
+ * All existing API endpoints are preserved unchanged.
+ * New: automatic mic start/stop, silence detection, live reactions,
+ *      avatar lip-sync, voice waveform, transcript, timer.
+ */
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import Webcam from 'react-webcam';
 import axios from 'axios';
 import { useNavigate } from 'react-router-dom';
 
+import AvatarInterviewer from '../components/AvatarInterviewer';
+import VoiceWaveform from '../components/VoiceWaveform';
+import LiveTranscript from '../components/LiveTranscript';
+import InterviewTimer from '../components/InterviewTimer';
+import ThinkingOverlay from '../components/ThinkingOverlay';
+import ExitInterviewModal from '../components/ExitInterviewModal';
+import { useLock } from '../context/LockContext';
+
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000/api';
 
+/* ── Reaction phrase pools (no repeat within session) ─────────── */
+const REACTION_POOLS = {
+  positive: [
+    'Excellent response! That shows strong technical depth.',
+    "That's a very solid answer. I appreciate your clarity.",
+    'Great perspective — you have clearly worked through this before.',
+    'Very well articulated. I like how you structured that.',
+    'Impressive. That is exactly the kind of thinking we look for.',
+    'Wonderful. You demonstrated both breadth and precision there.',
+  ],
+  neutral: [
+    "Interesting. Let me build on that with our next question.",
+    "I see — good attempt. You have covered some key points.",
+    "Noted. There are a few more areas we can explore together.",
+    "I can see your reasoning there. Let's dig a little deeper.",
+    "Okay, I appreciate your answer. Let's continue.",
+  ],
+  negative: [
+    "I understand. Let's approach this from a different angle.",
+    "Thank you for sharing that. Let's explore further.",
+    "Okay, let's keep going and look at another area of your skills.",
+    "Appreciate the effort. Moving on to our next topic.",
+    "That's a starting point — let's see how you handle the next one.",
+  ],
+};
+
+/* Tracks which indices have been used per sentiment, resets when exhausted */
+const usedReactionIdx = { positive: new Set(), neutral: new Set(), negative: new Set() };
+
+const pickReaction = (score) => {
+  const sentiment = score >= 7 ? 'positive' : score >= 4 ? 'neutral' : 'negative';
+  const pool = REACTION_POOLS[sentiment];
+  const used = usedReactionIdx[sentiment];
+
+  if (used.size >= pool.length) used.clear(); // reset if exhausted
+
+  let idx;
+  do { idx = Math.floor(Math.random() * pool.length); } while (used.has(idx));
+  used.add(idx);
+
+  return { text: pool[idx], sentiment };
+};
+
+/* ════════════════════════════════════════════════════════════════ */
 export default function InterviewScreen() {
-  const webcamRef = useRef(null);
-  const mediaRecorderRef = useRef(null);
-  
-  const [capturing, setCapturing] = useState(false);
-  const [recordedChunks, setRecordedChunks] = useState([]);
-  
-  const [question, setQuestion] = useState('Loading your first question...');
-  const [askedQuestionsList, setAskedQuestionsList] = useState([]);
-  const [isAiSpeaking, setIsAiSpeaking] = useState(false);
-  const [micError, setMicError] = useState('');
-  
-  // States: init, question, recording, transcribing, review_answer, evaluating
-  const [interviewState, setInterviewState] = useState('init'); 
-  const [questionsCount, setQuestionsCount] = useState(0);
-  const [scoreData, setScoreData] = useState([]);
-  
-  const [profileSkills, setProfileSkills] = useState('');
-  const [answerText, setAnswerText] = useState('');
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const timerRef = useRef(null);
-  
   const navigate = useNavigate();
-  
-  const [maxQuestions] = useState(() => {
-    const saved = localStorage.getItem('numQuestions');
-    return saved ? parseInt(saved, 10) : 5;
-  });
-  const [difficulty] = useState(() => {
-    return localStorage.getItem('difficulty') || 'Mid';
-  });
-  const [tone] = useState(() => {
-    return localStorage.getItem('tone') || 'Professional';
-  });
+  const { lockInterview, unlockInterview } = useLock();
+  const [showExitModal, setShowExitModal] = useState(false);
 
-  useEffect(() => {
-    if (!localStorage.getItem('token')) {
-      navigate('/login');
-      return;
-    }
-    const email = localStorage.getItem('email');
-    
-    // Fetch profile details (skills and target role)
-    const fetchProfileDetails = async () => {
-      try {
-        const profileRes = await axios.get(`${API_BASE}/interview/profile?email=${encodeURIComponent(email)}`);
-        setProfileSkills(profileRes.data.skills || '');
-      } catch (e) {
-        console.error("Failed to fetch profile skills:", e);
-      }
-    };
-    fetchProfileDetails();
+  /* ── Refs (accessible in async callbacks without stale closure) ── */
+  const webcamRef        = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const analyserRef      = useRef(null);   // Web Audio AnalyserNode for user voice
+  const audioCtxRef      = useRef(null);
+  const silenceCheckRef  = useRef(null);
+  const elapsedTimerRef  = useRef(null);
+  const stopRecordRef    = useRef(null);   // function to stop current recording
 
-    // Fetch initial question
-    const fetchInitialQuestion = async () => {
+  /* Conversation state refs (immune to stale closure) */
+  const phaseRef            = useRef('init');
+  const currentQRef         = useRef('');
+  const askedQsRef          = useRef([]);
+  const scoreDataRef        = useRef([]);
+  const qCountRef           = useRef(0);
+  const profileRef          = useRef({ name: 'there', skills: '', targetRole: 'Software Engineer' });
+  const isSpeakingRef       = useRef(false);
+  const sessionIdRef        = useRef(null);
+  const abortControllerRef  = useRef(null);
+
+  /* Settings (loaded once from localStorage) */
+  const emailRef       = useRef(localStorage.getItem('email') || '');
+  const maxQuestions   = parseInt(localStorage.getItem('numQuestions') || '5', 10);
+  const difficulty     = localStorage.getItem('difficulty') || 'Mid';
+  const tone           = localStorage.getItem('tone') || 'Professional';
+  const candidateName  = localStorage.getItem('userName') || 'You';
+
+  /* ── React state (drives re-renders) ─────────────────────────── */
+  const [phase, setPhaseUI]       = useState('init');
+  const [currentQuestion, setCQ]  = useState('');
+  const [isSpeaking, setIsSpeaking]   = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [isThinking, setIsThinking]   = useState(false);
+  const [reaction, setReaction]       = useState(null); // 'positive'|'neutral'|'negative'|null
+  const [transcript, setTranscript]   = useState([]);
+  const [statusMsg, setStatusMsg]     = useState('Starting your interview…');
+  const [micError, setMicError]       = useState('');
+  const [elapsedSeconds, setElapsedSec] = useState(0);
+  const [questionsCount, setQCount]   = useState(0);
+  const [answerText, setAnswerText]   = useState('');
+  const [showTypeInput, setShowType]  = useState(false);
+  const [thinkMsg, setThinkMsg]       = useState('Analyzing your answer…');
+  const [connectionState, setConnectionState] = useState('connected'); // 'connected', 'reconnecting', 'failed'
+
+  /* ── Network Resiliency Helper ───────────────────────────── */
+  const executeWithRetry = useCallback(async (apiCallFunc) => {
+    const intervals = [1000, 2000, 5000, 10000];
+    for (let i = 0; i <= intervals.length; i++) {
       try {
-        const res = await axios.post(`${API_BASE}/interview/generate-question`, {
-          email,
-          is_followup: false,
-          asked_questions: [],
-          difficulty,
-          tone
-        });
-        const initialQ = res.data.question.trim().replace(/\s+/g, ' ');
-        setQuestion(initialQ);
-        setAskedQuestionsList([initialQ]);
-        setInterviewState('question');
-        playAudio(initialQ);
+        const res = await apiCallFunc();
+        if (i > 0) setConnectionState('connected');
+        return res;
       } catch (err) {
-        console.error(err);
-        setQuestion("Could not load question. Please try again.");
+        if (axios.isCancel(err) || (err.response && err.response.status >= 400 && err.response.status < 500)) {
+          throw err;
+        }
+        if (i === intervals.length) {
+          setConnectionState('failed');
+          throw err;
+        }
+        setConnectionState('reconnecting');
+        await new Promise(r => setTimeout(r, intervals[i]));
       }
-    };
-    fetchInitialQuestion();
-
-    // Cleanup timer on unmount
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
+    }
   }, []);
 
-  // Helper timer for recording duration
-  useEffect(() => {
-    if (interviewState === 'recording') {
-      setRecordingSeconds(0);
-      timerRef.current = setInterval(() => {
-        setRecordingSeconds((prev) => prev + 1);
-      }, 1000);
+  /* ── Helper: sync phase ref + state ─────────────────────────── */
+  const setPhase = useCallback((p) => {
+    phaseRef.current = p;
+    setPhaseUI(p);
+  }, []);
+
+  /* ── Helper: add a message to transcript ────────────────────── */
+  const addMessage = useCallback((role, text) => {
+    setTranscript((prev) => [...prev, { id: Date.now() + Math.random(), role, text }]);
+  }, []);
+
+  /* ═══════════════════════════════════════════════════════════════
+     SPEAK — Browser Web Speech API (zero latency), backend TTS
+     as opt-in fallback when speechSynthesis is unavailable.
+  ════════════════════════════════════════════════════════════════ */
+  const speakText = useCallback((text, onComplete) => {
+    if (!text) { onComplete?.(); return; }
+
+    /* Stop any in-progress speech */
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+
+    isSpeakingRef.current = true;
+    setIsSpeaking(true);
+
+    const finish = () => {
+      isSpeakingRef.current = false;
+      setIsSpeaking(false);
+      onComplete?.();
+    };
+
+    if ('speechSynthesis' in window) {
+      const utterance = new SpeechSynthesisUtterance(text);
+
+      /* Pick best available English voice */
+      const voices = window.speechSynthesis.getVoices();
+      const voice =
+        voices.find((v) => v.name === 'Samantha') ||                       // macOS
+        voices.find((v) => v.name.includes('Google US English')) ||         // Chrome
+        voices.find((v) => v.lang === 'en-US' && /female/i.test(v.name)) ||
+        voices.find((v) => v.lang === 'en-US') ||
+        voices.find((v) => v.lang.startsWith('en-')) ||
+        voices[0];
+
+      if (voice) utterance.voice = voice;
+      utterance.rate   = 0.9;
+      utterance.pitch  = 1.05;
+      utterance.volume = 1;
+
+      utterance.onend   = finish;
+      utterance.onerror = finish;
+
+      /* Slight delay ensures voices are loaded in all browsers */
+      setTimeout(() => window.speechSynthesis.speak(utterance), 60);
     } else {
-      if (timerRef.current) {
-        clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
+      /* Fallback: backend TTS */
+      axios
+        .post(`${API_BASE}/interview/text-to-speech`, { text }, { 
+          responseType: 'blob',
+          signal: abortControllerRef.current?.signal 
+        })
+        .then((res) => {
+          const url  = URL.createObjectURL(res.data);
+          const audio = new Audio(url);
+          audio.onended = finish;
+          audio.onerror = finish;
+          audio.play();
+        })
+        .catch(err => {
+          if (!axios.isCancel(err)) finish();
+        });
     }
-  }, [interviewState]);
+  }, []);
 
-  const playAudio = async (text) => {
-    setIsAiSpeaking(true);
+  /* ═══════════════════════════════════════════════════════════════
+     SAVE REPORT & NAVIGATE — identical logic to original screen
+  ════════════════════════════════════════════════════════════════ */
+  const saveAndNavigate = useCallback(async (finalScoreData) => {
+    const overallScore = Math.round(
+      finalScoreData.reduce((s, d) => s + (d.score || 0), 0) / finalScoreData.length
+    );
     try {
-      const res = await axios.post(`${API_BASE}/interview/text-to-speech`, { text }, {
-        responseType: 'blob'
-      });
-      const url = URL.createObjectURL(res.data);
-      const audio = new Audio(url);
-      audio.onended = () => setIsAiSpeaking(false);
-      audio.play();
-    } catch (e) {
-      console.warn("Backend TTS failed, falling back to browser-native Web Speech API:", e);
-      if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
-        const voices = window.speechSynthesis.getVoices();
-        const englishVoice = voices.find(v => v.lang.startsWith('en-')) || voices[0];
-        if (englishVoice) {
-          utterance.voice = englishVoice;
-        }
-        utterance.onend = () => setIsAiSpeaking(false);
-        utterance.onerror = () => setIsAiSpeaking(false);
-        window.speechSynthesis.speak(utterance);
-      } else {
-        setIsAiSpeaking(false);
-      }
+      const saveRes = await axios.post(`${API_BASE}/interview/save-report`, {
+        email:         emailRef.current,
+        overall_score: overallScore,
+        score_data:    finalScoreData,
+        skills:        profileRef.current.skills,
+        session_id:    sessionIdRef.current,
+      }, { signal: abortControllerRef.current?.signal });
+      localStorage.setItem('lastReport', JSON.stringify(finalScoreData));
+      const id = saveRes.data.report_id;
+      navigate(id ? `/report?id=${id}` : '/report');
+    } catch {
+      navigate('/report');
     }
-  };
+  }, [navigate]);
 
-  const handleStartCaptureClick = () => {
-    setMicError('');
-    setRecordedChunks([]);
-    setAnswerText('');
-    setCapturing(true);
-    setInterviewState('recording');
-    
-    navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
-      let chunks = [];
-      let recorder;
-      
-      try {
-        // Attempt webm recording
-        recorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
-      } catch (e) {
-        try {
-          // Safari fallback
-          recorder = new MediaRecorder(stream, { mimeType: 'audio/mp4' });
-        } catch (e2) {
-          recorder = new MediaRecorder(stream);
-        }
-      }
-      
-      mediaRecorderRef.current = recorder;
-      
-      recorder.addEventListener('dataavailable', (e) => {
-        if (e.data && e.data.size > 0) {
-          chunks.push(e.data);
-        }
-      });
-      
-      recorder.addEventListener('stop', async () => {
-        setCapturing(false);
-        setInterviewState('transcribing');
-        
-        try {
-          const audioBlob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
-          const fd = new FormData();
-          fd.append('audio', audioBlob, 'recording.webm');
-          
-          const res = await axios.post(`${API_BASE}/interview/process-audio`, fd, {
-            headers: { 'Content-Type': 'multipart/form-data' }
-          });
-          
-          setAnswerText(res.data.text || '');
-        } catch (err) {
-          console.error("Speech transcription failed, fallback to blank editor", err);
-          setAnswerText('');
-        }
-        setInterviewState('review_answer');
-      });
-      
-      recorder.start();
-    }).catch(err => {
-      console.error("Microphone access error:", err);
-      let errorMsg = "Microphone access failed.";
-      if (err.name === 'PermissionDeniedError' || err.name === 'NotAllowedError') {
-        errorMsg = "Microphone permission was denied. Please allow microphone access in your browser settings and try again.";
-      } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
-        errorMsg = "No microphone device was found. Please connect a microphone and try again.";
-      } else {
-        errorMsg = `Microphone error: ${err.message || err.name}`;
-      }
-      setMicError(errorMsg);
-      // Fallback: instantly go to writing mode
-      setCapturing(false);
-      setInterviewState('review_answer');
-    });
-  };
+  /* ═══════════════════════════════════════════════════════════════
+     CLOSING — AI farewell, then navigate to /report
+  ════════════════════════════════════════════════════════════════ */
+  const speakClosing = useCallback((name, scoreData) => {
+    setPhase('closing');
+    setIsThinking(false);
+    const txt = `Thank you, ${name}. You have completed today's interview. Your responses have been carefully evaluated, and I'm now preparing your personalized performance report. You did great — best of luck with your future interviews!`;
+    addMessage('ai', txt);
+    setStatusMsg('Interview complete! Preparing your report…');
+    speakText(txt, () => setTimeout(() => saveAndNavigate(scoreData), 1500));
+  }, [setPhase, addMessage, speakText, saveAndNavigate]);
 
-  const handleStopCaptureClick = () => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-      mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop());
-    }
-  };
+  /* ═══════════════════════════════════════════════════════════════
+     PROCESS ANSWER — evaluate + generate next question
+  ════════════════════════════════════════════════════════════════ */
+  const processAnswer = useCallback(async (rawAnswer) => {
+    /* Snapshot mutable refs */
+    const question    = currentQRef.current;
+    const email       = emailRef.current;
+    const asked       = [...askedQsRef.current];
+    const scoreData   = [...scoreDataRef.current];
+    const qCount      = qCountRef.current;
 
-  const handleTypeAnswerClick = () => {
-    setAnswerText('');
-    setInterviewState('review_answer');
-  };
+    const finalAnswer = rawAnswer?.trim() || 'I need more time to think about this.';
 
-  const processAnswer = async () => {
-    setInterviewState('evaluating');
-    
-    // 1. Process Face periodically or now (fire-and-forget confidence score check)
+    addMessage('user', finalAnswer);
+
+    /* ── Face emotion capture (fire-and-forget) ── */
     if (webcamRef.current) {
       try {
-        const imageSrc = webcamRef.current.getScreenshot();
-        if (imageSrc) {
-          const res = await fetch(imageSrc);
-          const blob = await res.blob();
+        const img = webcamRef.current.getScreenshot();
+        if (img) {
+          const blob = await (await fetch(img)).blob();
           const fd = new FormData();
           fd.append('image', blob, 'face.jpg');
-          axios.post(`${API_BASE}/interview/process-face`, fd).catch(() => {});
+          axios.post(`${API_BASE}/interview/process-face`, fd, { signal: abortControllerRef.current?.signal }).catch(() => {});
         }
-      } catch (faceErr) {
-        console.error("Facial emotion analysis failed, skipping", faceErr);
-      }
+      } catch (_) {}
     }
 
-    // 2. Evaluate candidate's actual answers (with empty validation)
-    const finalAnswerText = answerText.trim() || "Yes, I have worked with this technology during my core projects.";
-    
+    setPhase('thinking');
+    setIsThinking(true);
+    setThinkMsg('Analyzing your answer…');
+
     try {
-      const evalRes = await axios.post(`${API_BASE}/interview/evaluate-answer?question=${encodeURIComponent(question)}&answer=${encodeURIComponent(finalAnswerText)}`);
-      
+      /* Min display time for ThinkingOverlay (2 – 4 s) */
+      const thinkDelay = 2000 + Math.random() * 2000;
+
+      /* Run evaluate + next-question concurrently with the delay */
+      const [evalRes, nextQRes] = await Promise.all([
+        executeWithRetry(() => axios.post(
+          `${API_BASE}/interview/evaluate-answer?question=${encodeURIComponent(question)}&answer=${encodeURIComponent(finalAnswer)}`,
+          {},
+          { signal: abortControllerRef.current?.signal }
+        )),
+        new Promise((resolve) =>
+          setTimeout(async () => {
+            const res = await executeWithRetry(() => axios.post(`${API_BASE}/interview/generate-question`, {
+              email,
+              is_followup: true,
+              previous_answer: finalAnswer,
+              current_skill: 'technical',
+              asked_questions: asked,
+              difficulty,
+              tone,
+            }, { signal: abortControllerRef.current?.signal }));
+            resolve(res);
+          }, thinkDelay / 2) // start next-Q generation halfway through think time
+        ),
+        new Promise((resolve) => setTimeout(resolve, thinkDelay)),
+      ]);
+
+      /* Accumulate score data */
       const newScoreData = [...scoreData, evalRes.data];
-      setScoreData(newScoreData);
-      
-      if (questionsCount + 1 >= maxQuestions) {
-        // Calculate overall score
-        const overallScore = Math.round(newScoreData.reduce((acc, curr) => acc + (curr.score || 0), 0) / newScoreData.length);
-        
-        // Save complete report, passing the active session skills string
-        const saveRes = await axios.post(`${API_BASE}/interview/save-report`, {
-          email: localStorage.getItem('email'),
-          overall_score: overallScore,
-          score_data: newScoreData,
-          skills: profileSkills
-        });
+      scoreDataRef.current = newScoreData;
 
-        localStorage.setItem('lastReport', JSON.stringify(newScoreData));
-        const reportId = saveRes.data.report_id;
-        if (reportId) {
-          navigate(`/report?id=${reportId}`);
-        } else {
-          navigate('/report');
-        }
-      } else {
-        setQuestionsCount(c => c + 1);
-        const cleanedAsked = Array.from(new Set([...askedQuestionsList, question]
-          .map(q => q.trim().replace(/\s+/g, ' '))
-        )).filter(Boolean);
-        
-        // Get next question
-        const nextQRes = await axios.post(`${API_BASE}/interview/generate-question`, {
-          email: localStorage.getItem('email'),
-          is_followup: true,
-          previous_answer: finalAnswerText,
-          current_skill: 'technical',
-          asked_questions: cleanedAsked,
-          difficulty,
-          tone
-        });
-        const nextQ = nextQRes.data.question.trim().replace(/\s+/g, ' ');
-        setQuestion(nextQ);
-        setAskedQuestionsList(prev => [...prev, nextQ]);
-        setInterviewState('question');
-        playAudio(nextQ);
+      const newQCount = qCount + 1;
+      qCountRef.current = newQCount;
+      setQCount(newQCount);
+
+      setIsThinking(false);
+
+      /* ── Finished? ── */
+      if (newQCount >= maxQuestions) {
+        speakClosing(profileRef.current.name, newScoreData);
+        return;
       }
-    } catch(err) {
-      console.error(err);
-      // Fail-safe to avoid losing the text candidate typed
-      setInterviewState('review_answer'); 
+
+      /* ── React with a short phrase ── */
+      const { text: reactionTxt, sentiment } = pickReaction(evalRes.data.score || 5);
+      setReaction(sentiment);
+      setPhase('reacting');
+      setStatusMsg('● AI Speaking');
+
+      speakText(reactionTxt, () => {
+        setReaction(null);
+
+        /* ── Ask next question ── */
+        const nextQ = (nextQRes.data?.question || '').trim().replace(/\s+/g, ' ');
+        currentQRef.current = nextQ;
+        setCQ(nextQ);
+        askedQsRef.current.push(nextQ);
+
+        setPhase('speaking');
+        addMessage('ai', nextQ);
+
+        speakText(nextQ, () => {
+          /* Auto-start listening after AI finishes speaking */
+          setPhase('listening');
+          startListeningRef.current?.();
+        });
+      });
+    } catch (err) {
+      if (axios.isCancel(err)) return; // Ignored if aborted
+      console.error('[InterviewScreen] processAnswer error:', err);
+      setIsThinking(false);
+      setStatusMsg('Error — please type your answer below.');
+      setShowType(true);
     }
-  };
+  }, [addMessage, difficulty, tone, maxQuestions, setPhase, speakText, speakClosing]);
 
-  const formatTime = (secs) => {
-    const mins = Math.floor(secs / 60);
-    const remaining = secs % 60;
-    return `${mins}:${remaining < 10 ? '0' : ''}${remaining}`;
-  };
+  /* ═══════════════════════════════════════════════════════════════
+     START LISTENING — auto-records with Web Audio silence detection
+  ════════════════════════════════════════════════════════════════ */
+  const startListening = useCallback(() => {
+    if (phaseRef.current === 'done' || phaseRef.current === 'closing') return;
 
-  let glowClass = '';
-  if (interviewState === 'recording') {
-    glowClass = 'glow-recording';
-  } else if (interviewState === 'transcribing' || interviewState === 'evaluating') {
-    glowClass = 'glow-transcribing';
-  } else if (isAiSpeaking) {
-    glowClass = 'glow-speaking';
-  }
+    setIsListening(true);
+    setMicError('');
+    setAnswerText('');
+    setShowType(false);
+    setStatusMsg('● Listening');
 
-  return (
-    <div className="flex gap-4" style={{ height: '70vh' }}>
-      {/* Left Column: Webcam & Video Capture Feed */}
-      <div className={`card ${glowClass}`} style={{ flex: 4, display: 'flex', flexDirection: 'column', overflow: 'hidden', transition: 'all 0.3s ease' }}>
-        <div style={{ flex: 1, background: '#090d16', borderRadius: '8px', overflow: 'hidden', position: 'relative', border: '1px solid var(--border-color)' }}>
-          <Webcam 
-            audio={false} 
-            ref={webcamRef} 
-            screenshotFormat="image/jpeg"
-            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-          />
-          {capturing && (
-            <div style={{ 
-              position: 'absolute', 
-              top: 20, 
-              left: 20, 
-              background: 'rgba(239, 68, 68, 0.95)', 
-              color: 'white', 
-              padding: '6px 12px', 
-              borderRadius: '20px', 
-              display: 'flex', 
-              alignItems: 'center', 
-              gap: '8px',
-              fontSize: '0.85rem',
-              fontWeight: 'bold',
-              boxShadow: '0 0 15px rgba(239, 68, 68, 0.4)',
-              animation: 'pulse 1.5s infinite'
-            }}>
-              <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#fff', display: 'inline-block' }}></span>
-              Rec {formatTime(recordingSeconds)}
-            </div>
-          )}
-        </div>
-      </div>
+    navigator.mediaDevices
+      .getUserMedia({ audio: true, video: false })
+      .then((stream) => {
+        let chunks = [];
+        let recorder;
+
+        /* Pick best supported MIME */
+        try { recorder = new MediaRecorder(stream, { mimeType: 'audio/webm' }); }
+        catch { try { recorder = new MediaRecorder(stream, { mimeType: 'audio/mp4' }); }
+                catch { recorder = new MediaRecorder(stream); } }
+
+        mediaRecorderRef.current = recorder;
+
+        /* ── Web Audio API for silence detection ── */
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const audioCtx = new AudioCtx();
+        const source   = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        analyserRef.current = audioCtx.state !== 'closed' ? analyser : null;
+        audioCtxRef.current = audioCtx;
+
+        const bufLen    = analyser.frequencyBinCount;
+        const dataArray = new Uint8Array(bufLen);
+
+        const CHECK_MS    = 200;   // polling interval
+        const VOL_THRESH  = 8;     // RMS below = silence
+        const AUTO_STOP   = 2500;  // ms silence after speech → auto-stop
+        const PROMPT_8S   = 8000;  // ms of no speech → gentle nudge
+        const PROMPT_20S  = 20000; // ms of no speech → offer repeat
+
+        let silenceMs    = 0;
+        let totalMs      = 0;
+        let hasSpoken    = false;
+        let nudged8      = false;
+        let nudged20     = false;
+
+        /* Expose stop function so manual button also works */
+        const doStop = () => {
+          clearInterval(silenceCheckRef.current);
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+            stream.getTracks().forEach((t) => t.stop());
+          }
+          if (audioCtx.state !== 'closed') audioCtx.close().catch(() => {});
+          analyserRef.current = null;
+        };
+        stopRecordRef.current = doStop;
+
+        silenceCheckRef.current = setInterval(() => {
+          if (phaseRef.current !== 'listening') {
+            clearInterval(silenceCheckRef.current);
+            return;
+          }
+
+          analyser.getByteFrequencyData(dataArray);
+          const rms = Math.sqrt(
+            dataArray.reduce((s, v) => s + v * v, 0) / bufLen
+          );
+
+          totalMs += CHECK_MS;
+
+          if (rms > VOL_THRESH) {
+            hasSpoken = true;
+            silenceMs = 0;
+          } else {
+            silenceMs += CHECK_MS;
+          }
+
+          /* Auto-stop 2.5s after candidate finishes speaking */
+          if (hasSpoken && silenceMs >= AUTO_STOP) {
+            doStop();
+            return;
+          }
+
+          /* 8s of silence → gentle prompt */
+          if (!hasSpoken && totalMs >= PROMPT_8S && !nudged8) {
+            nudged8 = true;
+            setStatusMsg("Take your time — whenever you're ready…");
+          }
+
+          /* 20s of silence → offer to repeat question */
+          if (!hasSpoken && totalMs >= PROMPT_20S && !nudged20) {
+            nudged20 = true;
+            setStatusMsg('Repeating the question for you…');
+            setTimeout(() => {
+              if (phaseRef.current === 'listening') {
+                speakText('Let me repeat the question. ' + currentQRef.current);
+              }
+            }, 800);
+          }
+        }, CHECK_MS);
+
+        /* ── MediaRecorder data handling ── */
+        recorder.addEventListener('dataavailable', (e) => {
+          if (e.data?.size > 0) chunks.push(e.data);
+        });
+
+        recorder.addEventListener('stop', async () => {
+          clearInterval(silenceCheckRef.current);
+          setIsListening(false);
+          setPhase('transcribing');
+          setStatusMsg('● Processing');
+
+          let transcribedText = '';
+
+          if (chunks.length > 0) {
+            try {
+              const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+              const fd   = new FormData();
+              fd.append('audio', blob, 'recording.webm');
+              const res  = await executeWithRetry(() => axios.post(`${API_BASE}/interview/process-audio`, fd, {
+                headers: { 'Content-Type': 'multipart/form-data' },
+                signal: abortControllerRef.current?.signal
+              }));
+              transcribedText = res.data.text || '';
+            } catch (err) {
+              if (!axios.isCancel(err)) {
+                console.error('[InterviewScreen] Transcription failed:', err);
+              }
+            }
+          }
+
+          await processAnswer(transcribedText);
+        });
+
+        recorder.start();
+      })
+      .catch((err) => {
+        console.error('[InterviewScreen] Microphone error:', err);
+        setIsListening(false);
+
+        const msg =
+          err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError'
+            ? 'Microphone permission denied. Please allow access and refresh.'
+            : err.name === 'NotFoundError'
+            ? 'No microphone found. Please type your answer below.'
+            : `Microphone error: ${err.message || err.name}`;
+
+        setMicError(msg);
+        setShowType(true);
+        setStatusMsg('Type your answer below');
+      });
+  }, [processAnswer, speakText, setPhase]);
+
+  /* Keep a stable ref to startListening for use inside async callbacks */
+  const startListeningRef = useRef(startListening);
+  useEffect(() => { startListeningRef.current = startListening; }, [startListening]);
+
+  /* ═══════════════════════════════════════════════════════════════
+     INITIALIZATION — fetch profile, generate first Q, speak greeting
+  ════════════════════════════════════════════════════════════════ */
+  useEffect(() => {
+    if (!localStorage.getItem('token')) { navigate('/login'); return; }
+
+    lockInterview(); // Lock the interview environment
+    abortControllerRef.current = new AbortController();
+
+    // Prevent accidental refresh / close and terminate session via beacon
+    const handleBeforeUnload = (e) => {
+      if (sessionIdRef.current && phaseRef.current !== 'done') {
+        const payload = JSON.stringify({
+          session_id: sessionIdRef.current,
+          score_data: scoreDataRef.current
+        });
+        navigator.sendBeacon(`${API_BASE}/interview/terminate-session`, payload);
+      }
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    // Prevent back navigation by pushing a dummy state
+    window.history.pushState(null, '', window.location.pathname);
+    const handlePopState = (e) => {
+      window.history.pushState(null, '', window.location.pathname);
+      setShowExitModal(true);
+    };
+    window.addEventListener('popstate', handlePopState);
+
+    /* Elapsed time counter */
+    elapsedTimerRef.current = setInterval(
+      () => setElapsedSec((s) => s + 1), 1000
+    );
+
+    /* Pre-load speechSynthesis voices (async in Chrome) */
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.getVoices();
+      window.speechSynthesis.addEventListener('voiceschanged', () => {
+        window.speechSynthesis.getVoices();
+      });
+    }
+
+    const init = async () => {
+      try {
+        // 0. Route Guard & Session Start
+        const existingSession = sessionStorage.getItem('activeSessionId');
+        if (existingSession) {
+          try {
+            const statusRes = await executeWithRetry(() => axios.get(`${API_BASE}/interview/session/${existingSession}/status`, { signal: abortControllerRef.current.signal }));
+            if (statusRes.data.status === 'TERMINATED') {
+              unlockInterview();
+              navigate('/dashboard');
+              return;
+            }
+          } catch (e) {}
+        }
+        
+        const sessionRes = await executeWithRetry(() => axios.post(`${API_BASE}/interview/start-session`, { email: emailRef.current }, { signal: abortControllerRef.current.signal }));
+        sessionIdRef.current = sessionRes.data.session_id;
+        sessionStorage.setItem('activeSessionId', sessionRes.data.session_id);
+
+        setStatusMsg('● Processing');
+
+        /* 1. Fetch profile */
+        const profileRes = await executeWithRetry(() => axios.get(
+          `${API_BASE}/interview/profile?email=${encodeURIComponent(emailRef.current)}`,
+          { signal: abortControllerRef.current.signal }
+        ));
+        profileRef.current = {
+          name:       profileRes.data.name       || 'there',
+          skills:     profileRes.data.skills     || '',
+          targetRole: profileRes.data.target_role || 'Software Engineer',
+        };
+
+        setStatusMsg('● Processing');
+
+        /* 2. Generate first question (existing endpoint, unchanged) */
+        const qRes = await executeWithRetry(() => axios.post(`${API_BASE}/interview/generate-question`, {
+          email:           emailRef.current,
+          is_followup:     false,
+          asked_questions: [],
+          difficulty,
+          tone,
+        }, { signal: abortControllerRef.current.signal }));
+
+        const firstQ = (qRes.data.question || '').trim().replace(/\s+/g, ' ');
+        currentQRef.current = firstQ;
+        setCQ(firstQ);
+        askedQsRef.current = [firstQ];
+
+        /* 3. Build greeting script */
+        const { name, targetRole } = profileRef.current;
+        const greeting = `Hello ${name}! Welcome to your mock interview. I'm Sarah, a Senior Software Engineer, and I'll be your interviewer today. We'll go through ${maxQuestions} questions covering your technical skills, projects, and professional experience for the ${targetRole} role. Take a breath, speak naturally, and don't hesitate to think out loud. Let's begin!`;
+
+        setPhase('greeting');
+        addMessage('ai', greeting);
+        setStatusMsg('● AI Speaking');
+
+        /* 4. Speak greeting → brief pause → speak first question → auto-listen */
+        speakText(greeting, () => {
+          setTimeout(() => {
+            setPhase('speaking');
+            addMessage('ai', firstQ);
+            setStatusMsg('● AI Speaking');
+
+            speakText(firstQ, () => {
+              setPhase('listening');
+              startListeningRef.current?.();
+            });
+          }, 900);
+        });
+      } catch (err) {
+        if (axios.isCancel(err)) return;
+        console.error('[InterviewScreen] Init error:', err);
+      }
+    };
+
+    /* Delay slightly so speechSynthesis voices load */
+    const initTimer = setTimeout(init, 600);
+
+    return () => {
+      clearTimeout(initTimer);
+      clearInterval(elapsedTimerRef.current);
+      clearInterval(silenceCheckRef.current);
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      if (audioCtxRef.current?.state !== 'closed') audioCtxRef.current?.close().catch(() => {});
       
-      {/* Right Column: AI Interactive Controller */}
-      <div className="card flex-col justify-between" style={{ flex: 3, background: 'rgba(15, 23, 42, 0.4)', border: '1px solid var(--border-color)', backdropFilter: 'blur(10px)' }}>
-        <div>
-          {micError && (
-            <div style={{
-              background: 'rgba(248, 81, 73, 0.1)',
-              border: '1px solid rgba(248, 81, 73, 0.4)',
-              color: '#ff7b72',
-              borderRadius: '8px',
-              padding: '0.8rem 1.2rem',
-              marginBottom: '1rem',
-              fontSize: '0.9rem',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              boxShadow: '0 0 15px rgba(248, 81, 73, 0.15)'
-            }}>
-              <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                ⚠️ {micError}
-              </span>
-              <button 
-                onClick={() => setMicError('')}
-                style={{ 
-                  background: 'none', 
-                  border: 'none', 
-                  color: '#ff7b72', 
-                  cursor: 'pointer', 
-                  fontWeight: 'bold',
-                  fontSize: '1.2rem',
-                  lineHeight: '1',
-                  padding: '0 4px'
-                }}
-              >
-                ×
-              </button>
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('popstate', handlePopState);
+      abortControllerRef.current?.abort();
+      unlockInterview();
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* ── Manual controls ──────────────────────────────────────── */
+  const handleManualStop = () => {
+    if (isListening && stopRecordRef.current) stopRecordRef.current();
+  };
+
+  const handleTypeSubmit = () => {
+    if (!answerText.trim()) return;
+    setShowType(false);
+    processAnswer(answerText);
+  };
+
+  const handleExitConfirm = async () => {
+    // 1-13: Force stop all resources and API calls
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    if (stopRecordRef.current) stopRecordRef.current();
+    if (webcamRef.current && webcamRef.current.stream) {
+      webcamRef.current.stream.getTracks().forEach(t => t.stop());
+    }
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    clearInterval(elapsedTimerRef.current);
+    clearInterval(silenceCheckRef.current);
+    
+    // 15-20: Terminate session in backend
+    if (sessionIdRef.current) {
+      try {
+        await axios.post(`${API_BASE}/interview/terminate-session`, {
+          session_id: sessionIdRef.current,
+          score_data: scoreDataRef.current
+        });
+      } catch (err) {
+        console.error('Failed to terminate session', err);
+      }
+    }
+    
+    // 14: Unlock navigation and redirect
+    unlockInterview();
+    setShowExitModal(false);
+    navigate('/dashboard');
+  };
+
+  /* ── Glow class for webcam border ── */
+  const webcamGlow =
+    phase === 'listening'    ? 'glow-recording'    :
+    phase === 'transcribing' ? 'glow-transcribing' :
+    isSpeaking               ? 'glow-speaking'     : '';
+
+  const avatarIsSpeaking =
+    phase === 'speaking' || phase === 'greeting' ||
+    phase === 'reacting' || phase === 'closing';
+
+  /* ════════════════════════════════════════════════════════════ */
+  return (
+    <div className="interview-page" style={{ position: 'relative' }}>
+      
+      {/* Network Failure Overlay */}
+      {connectionState === 'failed' && (
+        <div style={{
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+          background: 'rgba(0,0,0,0.8)', backdropFilter: 'blur(4px)',
+          zIndex: 99999, display: 'flex', alignItems: 'center', justifyContent: 'center'
+        }}>
+          <div className="card" style={{ background: 'var(--bg-secondary)', padding: '2rem', borderRadius: '12px', textAlign: 'center', maxWidth: '400px' }}>
+            <h3 style={{ color: 'var(--danger-color, #ef4444)', marginBottom: '1rem' }}>Connection Lost</h3>
+            <p style={{ color: 'var(--text-secondary)', marginBottom: '1.5rem' }}>Unable to reconnect to the interview server. Please check your internet connection.</p>
+            <div style={{ display: 'flex', gap: '1rem', justifyContent: 'center' }}>
+              <button className="btn btn-primary" onClick={() => setConnectionState('reconnecting')}>Retry Connection</button>
+              <button className="btn btn-outline" onClick={() => setShowExitModal(true)} style={{ color: 'var(--danger-color, #ef4444)', borderColor: 'var(--danger-color, #ef4444)' }}>Exit Interview</button>
             </div>
-          )}
-          <div className="flex justify-between items-center mb-4">
-            <h3 style={{ margin: 0, color: 'var(--text-primary)', fontSize: '1.25rem' }}>Question {questionsCount + 1} of {maxQuestions}</h3>
-            {isAiSpeaking && (
-              <span className="animate-pulse" style={{ color: 'var(--accent-primary)', fontSize: '0.85rem', fontWeight: 'bold' }}>
-                🔊 Speaking...
-              </span>
-            )}
-          </div>
-          
-          <div style={{ 
-            padding: '1.25rem', 
-            background: 'rgba(255, 255, 255, 0.03)', 
-            borderRadius: '8px', 
-            fontStyle: 'italic', 
-            fontSize: '1rem',
-            lineHeight: '1.5',
-            color: 'var(--text-primary)',
-            borderLeft: '4px solid var(--accent-primary)',
-            marginBottom: '1.5rem'
-          }}>
-            "{question}"
           </div>
         </div>
+      )}
 
-        {/* Dynamic State Control Center */}
-        <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: '1.25rem' }}>
-          {interviewState === 'question' && (
-            <div className="flex-col gap-2">
-              {isAiSpeaking ? (
-                <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '1rem 0' }}>
-                  <p style={{ margin: 0, fontSize: '0.9rem' }}>Please listen carefully to the AI interviewer...</p>
-                </div>
-              ) : (
-                <div className="flex gap-2">
-                  <button 
-                    className="btn btn-primary" 
-                    style={{ flex: 1, padding: '0.8rem', background: 'linear-gradient(135deg, var(--accent-primary) 0%, #7c3aed 100%)' }} 
-                    onClick={handleStartCaptureClick}
-                  >
-                    🎤 Record Answer
-                  </button>
-                  <button 
-                    className="btn btn-outline" 
-                    style={{ flex: 1, padding: '0.8rem' }} 
-                    onClick={handleTypeAnswerClick}
-                  >
-                    ✍️ Type Answer
-                  </button>
-                </div>
-              )}
+      {/* ── Top timer bar ─────────────────────────────────────── */}
+      <InterviewTimer
+        elapsedSeconds={elapsedSeconds}
+        questionNumber={questionsCount + 1}
+        maxQuestions={maxQuestions}
+        onExitClick={() => setShowExitModal(true)}
+      />
+
+      {/* ── Main two-column grid ──────────────────────────────── */}
+      <div className="interview-grid">
+
+        {/* ════════ LEFT — AI Interviewer ════════ */}
+        <div className="interview-col ai-col">
+          {/* Avatar */}
+          <AvatarInterviewer
+            isSpeaking={avatarIsSpeaking && isSpeaking}
+            isListening={phase === 'listening'}
+            isThinking={phase === 'thinking'}
+            reaction={reaction}
+            interviewerName="Sarah"
+            interviewerTitle="Senior Software Engineer"
+          />
+
+          {/* AI Voice Waveform */}
+          <VoiceWaveform
+            active={avatarIsSpeaking && isSpeaking}
+            color="var(--accent-primary)"
+            label="Sarah Speaking"
+          />
+
+          {/* Speech bubble showing current question */}
+          {currentQuestion && phase !== 'init' && phase !== 'greeting' && (
+            <div className="speech-bubble">
+              <div className="speech-bubble-arrow" />
+              <p className="speech-bubble-text">"{currentQuestion}"</p>
             </div>
           )}
+        </div>
 
-          {interviewState === 'recording' && (
-            <div className="flex-col gap-3 text-center">
-              <div style={{ display: 'flex', justifyContent: 'center', gap: '4px', margin: '0.5rem 0' }}>
-                <span className="equalizer-bar" style={{ animation: 'bounce 0.8s infinite 0.1s' }}></span>
-                <span className="equalizer-bar" style={{ animation: 'bounce 0.8s infinite 0.3s' }}></span>
-                <span className="equalizer-bar" style={{ animation: 'bounce 0.8s infinite 0.5s' }}></span>
-                <span className="equalizer-bar" style={{ animation: 'bounce 0.8s infinite 0.2s' }}></span>
-                <span className="equalizer-bar" style={{ animation: 'bounce 0.8s infinite 0.4s' }}></span>
+        {/* ════════ RIGHT — Candidate ════════ */}
+        <div className="interview-col candidate-col">
+          {/* Webcam */}
+          <div className={`webcam-card ${webcamGlow}`}>
+            <Webcam
+              audio={false}
+              ref={webcamRef}
+              screenshotFormat="image/jpeg"
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                borderRadius: '12px',
+                display: 'block',
+              }}
+            />
+
+            {/* REC badge */}
+            {phase === 'listening' && (
+              <div className="rec-badge">
+                <span className="rec-dot" /> REC
               </div>
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', margin: '0 0 1rem 0' }}>Recording active. Speak clearly into your mic...</p>
-              <button className="btn btn-success w-full" style={{ padding: '0.8rem' }} onClick={handleStopCaptureClick}>
-                ⏹️ Stop & Transcribe
-              </button>
-            </div>
-          )}
+            )}
 
-          {interviewState === 'transcribing' && (
-            <div className="text-center" style={{ padding: '1rem 0' }}>
-              <div className="animate-pulse" style={{ color: 'var(--accent-primary)', fontSize: '0.95rem', fontWeight: 'bold' }}>
-                🤖 AI is transcribing your voice...
-              </div>
-            </div>
-          )}
+            {/* Candidate label */}
+            <div className="candidate-label-chip">{candidateName}</div>
+          </div>
 
-          {interviewState === 'review_answer' && (
-            <div className="flex-col gap-3">
-              <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', fontWeight: 'bold', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                Review and Edit your response:
-              </label>
-              <textarea 
-                value={answerText}
-                onChange={(e) => setAnswerText(e.target.value)}
-                placeholder="No audio recorded yet. Feel free to type your response here directly..."
+          {/* User Voice Waveform */}
+          <VoiceWaveform
+            active={phase === 'listening'}
+            color="var(--success)"
+            label="Your Voice"
+            analyser={analyserRef.current}
+          />
+
+          {/* Status message */}
+          {(statusMsg || connectionState === 'reconnecting') && (
+            <div className="status-message-bar">
+              <span
+                className="status-dot"
                 style={{
-                  width: '100%',
-                  height: '100px',
-                  background: 'rgba(0,0,0,0.2)',
-                  border: '1px solid var(--border-color)',
-                  borderRadius: '6px',
-                  color: '#fff',
-                  padding: '0.75rem',
-                  fontSize: '0.9rem',
-                  resize: 'none',
-                  lineHeight: '1.4',
-                  fontFamily: 'inherit'
+                  background:
+                    connectionState === 'reconnecting' ? 'var(--warning)' :
+                    phase === 'listening'    ? 'var(--success)' :
+                    phase === 'transcribing' ? '#8b5cf6'        :
+                    phase === 'thinking'     ? 'var(--warning)' :
+                    'var(--accent-primary)',
                 }}
               />
-              <div className="flex gap-2">
-                <button 
-                  className="btn btn-outline" 
-                  style={{ flex: 1, padding: '0.6rem' }} 
-                  onClick={() => setInterviewState('question')}
-                >
-                  🔄 Restart
-                </button>
-                <button 
-                  className="btn btn-primary" 
-                  style={{ flex: 2, padding: '0.6rem', background: 'linear-gradient(135deg, var(--success) 0%, #15803d 100%)', border: 'none' }} 
-                  onClick={processAnswer}
-                >
-                  🚀 Submit & Evaluate
-                </button>
-              </div>
+              {connectionState === 'reconnecting' ? '● Reconnecting...' : statusMsg}
             </div>
           )}
 
-          {interviewState === 'evaluating' && (
-            <div className="text-center" style={{ padding: '1.5rem 0' }}>
-              <div className="animate-pulse" style={{ color: 'var(--accent-primary)', fontSize: '0.95rem', fontWeight: 'bold', display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'center' }}>
-                <span>🧠 Analyzing response metrics...</span>
-                <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', fontWeight: 'normal' }}>Generating expert model answers and computing scorecard...</span>
-              </div>
+          {/* Mic error banner */}
+          {micError && (
+            <div className="mic-error-bar">
+              <span>⚠️ {micError}</span>
+              <button onClick={() => setMicError('')}>×</button>
+            </div>
+          )}
+
+          {/* Thinking overlay (on candidate side) */}
+          {phase === 'thinking' && (
+            <ThinkingOverlay visible message={thinkMsg} />
+          )}
+
+          {/* Manual control buttons */}
+          {phase === 'listening' && (
+            <div className="interview-controls-row">
+              <button className="btn btn-outline stop-mic-btn" onClick={handleManualStop}>
+                ⏹ Done Speaking
+              </button>
+              <button
+                className="btn btn-outline type-toggle-btn"
+                onClick={() => setShowType((v) => !v)}
+              >
+                ✍️ Type Instead
+              </button>
+            </div>
+          )}
+
+          {/* Type-answer fallback */}
+          {(showTypeInput || micError) &&
+            (phase === 'listening' || phase === 'transcribing') && (
+            <div className="type-answer-panel">
+              <textarea
+                className="type-answer-textarea"
+                value={answerText}
+                onChange={(e) => setAnswerText(e.target.value)}
+                placeholder="Type your answer here… (Ctrl+Enter to submit)"
+                rows={4}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && e.ctrlKey) handleTypeSubmit();
+                }}
+              />
+              <button
+                className="btn btn-primary"
+                style={{ marginTop: '0.5rem', width: '100%' }}
+                onClick={handleTypeSubmit}
+                disabled={!answerText.trim()}
+              >
+                Submit Answer →
+              </button>
             </div>
           )}
         </div>
       </div>
+
+      {/* ── Live Transcript ───────────────────────────────────── */}
+      <LiveTranscript
+        messages={transcript}
+        isTranscribing={phase === 'transcribing'}
+      />
+
+      {/* ── Exit Confirmation Modal ────────────────────────────── */}
+      <ExitInterviewModal
+        isOpen={showExitModal}
+        onCancel={() => setShowExitModal(false)}
+        onConfirm={handleExitConfirm}
+      />
     </div>
   );
 }
-

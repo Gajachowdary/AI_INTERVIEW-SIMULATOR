@@ -157,7 +157,17 @@ export default function Report() {
     );
   }
 
-  const { name, email, target_role, timestamp, overall_score, score_data, skills } = report;
+  const { name, email, target_role, timestamp, overall_score, score_data, skills, status } = report;
+
+  if (status === 'TERMINATED' && (!score_data || score_data.length === 0)) {
+    return (
+      <div className="card text-center" style={{ padding: '3rem 2rem', maxWidth: '600px', margin: '2rem auto' }}>
+        <h2 style={{ color: 'var(--warning)' }}>⚠️ Interview Terminated</h2>
+        <p style={{ color: 'var(--text-secondary)', margin: '1rem 0 2rem 0' }}>Interview terminated before completion.</p>
+        <button className="btn btn-primary" onClick={() => navigate('/dashboard')}>Back to Dashboard</button>
+      </div>
+    );
+  }
 
   // Format date and time beautifully
   const formattedDate = new Date(timestamp).toLocaleDateString(undefined, {
@@ -192,10 +202,28 @@ export default function Report() {
             letterSpacing: '0.05em',
             textTransform: 'uppercase',
             display: 'inline-block',
-            marginBottom: '0.5rem'
+            marginBottom: '0.5rem',
+            marginRight: '0.5rem'
           }}>
             🎯 Corporate Evaluation Form
           </span>
+          {status === 'TERMINATED' && (
+            <span style={{ 
+              background: 'rgba(239, 68, 68, 0.15)', 
+              color: 'var(--danger-color, #ef4444)', 
+              padding: '0.3rem 0.8rem', 
+              borderRadius: '20px', 
+              fontSize: '0.75rem', 
+              fontWeight: 'bold', 
+              letterSpacing: '0.05em',
+              textTransform: 'uppercase',
+              display: 'inline-block',
+              marginBottom: '0.5rem',
+              border: '1px solid currentColor'
+            }}>
+              Terminated Early
+            </span>
+          )}
           <h1 style={{ fontSize: '2.2rem', margin: 0, fontWeight: '800', background: 'linear-gradient(90deg, #fff 0%, #cbd5e1 100%)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent' }}>
             Mock Interview Feedback
           </h1>
@@ -248,7 +276,9 @@ export default function Report() {
           }}>
             {overall_score}
           </div>
-          <h3 style={{ margin: 0, fontSize: '1.2rem', fontWeight: 'bold' }}>Overall Performance</h3>
+          <h3 style={{ margin: 0, fontSize: '1.2rem', fontWeight: 'bold' }}>
+            {status === 'TERMINATED' ? 'Partial Score' : 'Overall Performance'}
+          </h3>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.3rem' }}>
             {overall_score >= 8 ? 'Outstanding Fit' : overall_score >= 5 ? 'Competent Candidate' : 'Requires Guidance'}
           </p>

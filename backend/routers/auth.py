@@ -1,12 +1,13 @@
 # pyrefly: ignore [missing-import]
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, status, Depends
+import os
 # pyrefly: ignore [missing-import]
 from pydantic import BaseModel, EmailStr
+from datetime import datetime, timedelta
+# pyrefly: ignore [missing-import]
+import jwt
 # pyrefly: ignore [missing-import]
 import bcrypt
-from jose import jwt
-from datetime import datetime, timedelta
-import os
 from database import db
 
 router = APIRouter()
@@ -99,7 +100,4 @@ def login(user: UserLogin):
     except HTTPException:
         raise
     except Exception as e:
-        print(f"Login error: {e}")
-        import traceback
-        traceback.print_exc()
         raise HTTPException(status_code=500, detail="Internal server error during login")

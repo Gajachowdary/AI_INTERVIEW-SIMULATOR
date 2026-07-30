@@ -2,8 +2,12 @@
 from fastapi import FastAPI
 # pyrefly: ignore [missing-import]
 from fastapi.middleware.cors import CORSMiddleware
+# pyrefly: ignore [missing-import]
 from routers import auth, interview
+# pyrefly: ignore [missing-import]
+from dotenv import load_dotenv
 import os
+load_dotenv()
 
 app = FastAPI(title="AI Interview API")
 

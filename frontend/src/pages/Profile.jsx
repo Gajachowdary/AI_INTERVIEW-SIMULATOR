@@ -16,6 +16,12 @@ export default function Profile() {
   const [editMode, setEditMode] = useState(false);
   const [name, setName] = useState('');
   const [targetRole, setTargetRole] = useState('');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [yearsOfExperience, setYearsOfExperience] = useState('');
+  const [college, setCollege] = useState('');
+  const [degree, setDegree] = useState('');
+  const [graduationYear, setGraduationYear] = useState('');
+  const [location, setLocation] = useState('');
 
   useEffect(() => {
     const email = localStorage.getItem('email');
@@ -31,6 +37,12 @@ export default function Profile() {
         setProfile(res.data);
         setName(res.data.name || '');
         setTargetRole(res.data.target_role || '');
+        setPhoneNumber(res.data.phone_number || '');
+        setYearsOfExperience(res.data.years_of_experience || '');
+        setCollege(res.data.college || '');
+        setDegree(res.data.degree || '');
+        setGraduationYear(res.data.graduation_year || '');
+        setLocation(res.data.location || '');
       } catch (err) {
         console.error(err);
         setError('Failed to retrieve profile data. Please make sure the backend is running.');
@@ -52,9 +64,25 @@ export default function Profile() {
       await axios.post(`${API_BASE}/interview/update-profile`, {
         email,
         name,
-        target_role: targetRole
+        target_role: targetRole,
+        phone_number: phoneNumber,
+        years_of_experience: yearsOfExperience,
+        college,
+        degree,
+        graduation_year: graduationYear,
+        location
       });
-      setProfile({ ...profile, name, target_role: targetRole });
+      setProfile({ 
+        ...profile, 
+        name, 
+        target_role: targetRole,
+        phone_number: phoneNumber,
+        years_of_experience: yearsOfExperience,
+        college,
+        degree,
+        graduation_year: graduationYear,
+        location
+      });
       localStorage.setItem('userName', name);
       setSuccessMsg('Profile updated successfully! ✨');
       setEditMode(false);
@@ -159,19 +187,25 @@ export default function Profile() {
               </span>
               
               <div style={{
-                display: 'flex',
-                justifyContent: 'center',
-                gap: '2rem',
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+                gap: '1rem',
                 margin: '1.5rem 0',
-                padding: '1rem 0',
-                borderTop: '1px solid var(--border-color)',
-                borderBottom: '1px solid var(--border-color)',
+                padding: '1.5rem',
+                background: 'var(--bg-secondary)',
+                borderRadius: '12px',
+                border: '1px solid var(--border-subtle)',
                 fontSize: '0.9rem',
-                color: 'var(--text-secondary)'
+                color: 'var(--text-secondary)',
+                textAlign: 'left'
               }}>
-                <div>
-                  <strong>Email ID:</strong> <span style={{ color: 'var(--text-primary)', fontFamily: 'monospace' }}>{profile?.email}</span>
-                </div>
+                <div><strong>Email ID:</strong> <div style={{ color: 'var(--text-primary)', fontFamily: 'monospace' }}>{profile?.email}</div></div>
+                <div><strong>Phone Number:</strong> <div style={{ color: 'var(--text-primary)' }}>{profile?.phone_number || 'Not Set'}</div></div>
+                <div><strong>Location:</strong> <div style={{ color: 'var(--text-primary)' }}>{profile?.location || 'Not Set'}</div></div>
+                <div><strong>Years of Experience:</strong> <div style={{ color: 'var(--text-primary)' }}>{profile?.years_of_experience || 'Not Set'}</div></div>
+                <div><strong>College / University:</strong> <div style={{ color: 'var(--text-primary)' }}>{profile?.college || 'Not Set'}</div></div>
+                <div><strong>Degree:</strong> <div style={{ color: 'var(--text-primary)' }}>{profile?.degree || 'Not Set'}</div></div>
+                <div><strong>Graduation Year:</strong> <div style={{ color: 'var(--text-primary)' }}>{profile?.graduation_year || 'Not Set'}</div></div>
               </div>
 
               <button 
@@ -189,8 +223,9 @@ export default function Profile() {
               </h3>
               
               <div className="form-group">
-                <label style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>Full Name</label>
+                <label htmlFor="profile-name-input" style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>Full Name</label>
                 <input 
+                  id="profile-name-input"
                   type="text" 
                   value={name} 
                   onChange={(e) => setName(e.target.value)} 
@@ -208,8 +243,9 @@ export default function Profile() {
               </div>
 
               <div className="form-group">
-                <label style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>Target Career Role</label>
+                <label htmlFor="profile-target-role-input" style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>Target Career Role</label>
                 <input 
+                  id="profile-target-role-input"
                   type="text" 
                   value={targetRole} 
                   onChange={(e) => setTargetRole(e.target.value)} 
@@ -227,6 +263,45 @@ export default function Profile() {
                 />
               </div>
 
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                <div className="form-group">
+                  <label htmlFor="profile-phone-input" style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>Phone Number</label>
+                  <input id="profile-phone-input" type="text" value={phoneNumber} onChange={(e) => setPhoneNumber(e.target.value)}
+                    style={{ width: '100%', background: 'rgba(0,0,0,0.1)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-primary)', padding: '0.75rem', fontSize: '0.95rem' }} />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="profile-location-input" style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>Location</label>
+                  <input id="profile-location-input" type="text" value={location} onChange={(e) => setLocation(e.target.value)}
+                    style={{ width: '100%', background: 'rgba(0,0,0,0.1)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-primary)', padding: '0.75rem', fontSize: '0.95rem' }} />
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                <div className="form-group">
+                  <label htmlFor="profile-yoe-input" style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>Years of Experience</label>
+                  <input id="profile-yoe-input" type="text" value={yearsOfExperience} onChange={(e) => setYearsOfExperience(e.target.value)}
+                    style={{ width: '100%', background: 'rgba(0,0,0,0.1)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-primary)', padding: '0.75rem', fontSize: '0.95rem' }} />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="profile-college-input" style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>College / University</label>
+                  <input id="profile-college-input" type="text" value={college} onChange={(e) => setCollege(e.target.value)}
+                    style={{ width: '100%', background: 'rgba(0,0,0,0.1)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-primary)', padding: '0.75rem', fontSize: '0.95rem' }} />
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
+                <div className="form-group">
+                  <label htmlFor="profile-degree-input" style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>Degree</label>
+                  <input id="profile-degree-input" type="text" value={degree} onChange={(e) => setDegree(e.target.value)}
+                    style={{ width: '100%', background: 'rgba(0,0,0,0.1)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-primary)', padding: '0.75rem', fontSize: '0.95rem' }} />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="profile-grad-input" style={{ fontSize: '0.8rem', fontWeight: 'bold', color: 'var(--text-secondary)', marginBottom: '0.4rem', display: 'block' }}>Graduation Year</label>
+                  <input id="profile-grad-input" type="text" value={graduationYear} onChange={(e) => setGraduationYear(e.target.value)}
+                    style={{ width: '100%', background: 'rgba(0,0,0,0.1)', border: '1px solid var(--border-color)', borderRadius: '8px', color: 'var(--text-primary)', padding: '0.75rem', fontSize: '0.95rem' }} />
+                </div>
+              </div>
+
               <div style={{ display: 'flex', gap: '1rem', marginTop: '0.5rem' }}>
                 <button 
                   type="button" 
@@ -235,6 +310,12 @@ export default function Profile() {
                     setEditMode(false);
                     setName(profile?.name || '');
                     setTargetRole(profile?.target_role || '');
+                    setPhoneNumber(profile?.phone_number || '');
+                    setYearsOfExperience(profile?.years_of_experience || '');
+                    setCollege(profile?.college || '');
+                    setDegree(profile?.degree || '');
+                    setGraduationYear(profile?.graduation_year || '');
+                    setLocation(profile?.location || '');
                   }}
                   style={{ flex: 1, padding: '0.7rem' }}
                 >

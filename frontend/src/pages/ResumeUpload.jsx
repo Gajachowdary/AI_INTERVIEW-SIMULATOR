@@ -110,10 +110,11 @@ export default function ResumeUpload() {
         </p>
         
         <div style={{ margin: '0 0 1.5rem 0', textAlign: 'left' }}>
-          <label style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.08em', color: 'var(--text-secondary)', fontWeight: '700', marginBottom: '0.5rem', display: 'block' }}>
+          <label htmlFor="target-role-input" style={{ fontSize: '0.75rem', textTransform: 'uppercase', letterSpacing: '0.08em', color: 'var(--text-secondary)', fontWeight: '700', marginBottom: '0.5rem', display: 'block' }}>
             Target Interview Role / Position
           </label>
           <input 
+            id="target-role-input"
             type="text"
             value={targetRole}
             onChange={(e) => setTargetRole(e.target.value)}
@@ -167,6 +168,8 @@ export default function ResumeUpload() {
           }}
         >
           <input 
+            id="resume-file-input"
+            aria-label="Upload Resume File"
             type="file" 
             accept=".pdf,.docx,.txt" 
             onChange={handleFileChange}
