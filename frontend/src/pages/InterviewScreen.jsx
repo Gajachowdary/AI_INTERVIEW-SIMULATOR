@@ -21,6 +21,7 @@ import InterviewTimer from '../components/InterviewTimer';
 import ThinkingOverlay from '../components/ThinkingOverlay';
 import ExitInterviewModal from '../components/ExitInterviewModal';
 import { useLock } from '../context/LockContext';
+import useInterviewMonitor from '../hooks/useInterviewMonitor';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000/api';
 
@@ -81,6 +82,8 @@ export default function InterviewScreen() {
   const silenceCheckRef  = useRef(null);
   const elapsedTimerRef  = useRef(null);
   const stopRecordRef    = useRef(null);   // function to stop current recording
+  const isPausedRef      = useRef(false);
+  const fallbackAudioRef = useRef(null);
 
   /* Conversation state refs (immune to stale closure) */
   const phaseRef            = useRef('init');
@@ -92,6 +95,13 @@ export default function InterviewScreen() {
   const isSpeakingRef       = useRef(false);
   const sessionIdRef        = useRef(null);
   const abortControllerRef  = useRef(null);
+
+  /* ── STRICT STATE LOCKS ──────────────────────────────────────── */
+  const isGeneratingQRef    = useRef(false);
+  const isProcessingRef     = useRef(false);
+  const lastSpokenTextRef   = useRef('');
+  const hasInitializedRef   = useRef(false);
+  const speakCompleteLockedRef = useRef(false);
 
   /* Settings (loaded once from localStorage) */
   const emailRef       = useRef(localStorage.getItem('email') || '');
@@ -108,7 +118,8 @@ export default function InterviewScreen() {
   const [isThinking, setIsThinking]   = useState(false);
   const [reaction, setReaction]       = useState(null); // 'positive'|'neutral'|'negative'|null
   const [transcript, setTranscript]   = useState([]);
-  const [statusMsg, setStatusMsg]     = useState('Starting your interview…');
+  const [statusMsg, setStatusMsg]     = useState('Awaiting Full Screen…');
+  const [hasStarted, setHasStarted]   = useState(false);
   const [micError, setMicError]       = useState('');
   const [elapsedSeconds, setElapsedSec] = useState(0);
   const [questionsCount, setQCount]   = useState(0);
@@ -116,6 +127,10 @@ export default function InterviewScreen() {
   const [showTypeInput, setShowType]  = useState(false);
   const [thinkMsg, setThinkMsg]       = useState('Analyzing your answer…');
   const [connectionState, setConnectionState] = useState('connected'); // 'connected', 'reconnecting', 'failed'
+  const [displayedAIString, setDisplayedAIString] = useState('');
+  const [fullscreenError, setFullscreenError] = useState('');
+
+  const { monitorStatus, alerts } = useInterviewMonitor(webcamRef);
 
   /* ── Network Resiliency Helper ───────────────────────────── */
   const executeWithRetry = useCallback(async (apiCallFunc) => {
@@ -134,10 +149,33 @@ export default function InterviewScreen() {
           throw err;
         }
         setConnectionState('reconnecting');
-        await new Promise(r => setTimeout(r, intervals[i]));
+        if (!isPausedRef.current) await new Promise(r => setTimeout(r, intervals[i]));
       }
     }
   }, []);
+
+  /* Pause and Resume Logic */
+  const isPaused = hasStarted && !monitorStatus.fullScreen;
+
+  useEffect(() => {
+    isPausedRef.current = isPaused;
+
+    if (isPaused) {
+      if ('speechSynthesis' in window) window.speechSynthesis.pause();
+      if (fallbackAudioRef.current) fallbackAudioRef.current.pause();
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        mediaRecorderRef.current.pause();
+      }
+    } else if (hasStarted) {
+      if ('speechSynthesis' in window) window.speechSynthesis.resume();
+      if (fallbackAudioRef.current && fallbackAudioRef.current.paused) {
+        fallbackAudioRef.current.play().catch(()=>{});
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'paused') {
+        mediaRecorderRef.current.resume();
+      }
+    }
+  }, [isPaused, hasStarted]);
 
   /* ── Helper: sync phase ref + state ─────────────────────────── */
   const setPhase = useCallback((p) => {
@@ -157,13 +195,24 @@ export default function InterviewScreen() {
   const speakText = useCallback((text, onComplete) => {
     if (!text) { onComplete?.(); return; }
 
+    /* Prevent duplicate identical TTS in immediate succession */
+    if (lastSpokenTextRef.current === text) {
+      console.warn('[InterviewScreen] Caught duplicate TTS attempt:', text);
+      return;
+    }
+    lastSpokenTextRef.current = text;
+
     /* Stop any in-progress speech */
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
 
     isSpeakingRef.current = true;
     setIsSpeaking(true);
+    setDisplayedAIString('');
 
+    let finishCalled = false;
     const finish = () => {
+      if (finishCalled) return;
+      finishCalled = true;
       isSpeakingRef.current = false;
       setIsSpeaking(false);
       onComplete?.();
@@ -189,6 +238,12 @@ export default function InterviewScreen() {
 
       utterance.onend   = finish;
       utterance.onerror = finish;
+      
+      utterance.onboundary = (event) => {
+        if (event.name === 'word') {
+          setDisplayedAIString(text.substring(0, event.charIndex + event.charLength));
+        }
+      };
 
       /* Slight delay ensures voices are loaded in all browsers */
       setTimeout(() => window.speechSynthesis.speak(utterance), 60);
@@ -202,9 +257,36 @@ export default function InterviewScreen() {
         .then((res) => {
           const url  = URL.createObjectURL(res.data);
           const audio = new Audio(url);
-          audio.onended = finish;
-          audio.onerror = finish;
-          audio.play();
+          fallbackAudioRef.current = audio;
+          
+          audio.addEventListener('loadedmetadata', () => {
+            const duration = audio.duration * 1000;
+            const words = text.split(' ');
+            let i = 0;
+            const intervalTime = duration / Math.max(words.length, 1);
+            const timer = setInterval(() => {
+              if (isPausedRef.current) return;
+              if (i >= words.length) {
+                clearInterval(timer);
+                setDisplayedAIString(text);
+              } else {
+                setDisplayedAIString(words.slice(0, i + 1).join(' '));
+                i++;
+              }
+            }, intervalTime);
+            
+            audio.onended = () => {
+              clearInterval(timer);
+              setDisplayedAIString(text);
+              finish();
+            };
+            audio.onerror = () => {
+              clearInterval(timer);
+              finish();
+            };
+          });
+          
+          if (!isPausedRef.current) audio.play().catch(()=>{});
         })
         .catch(err => {
           if (!axios.isCancel(err)) finish();
@@ -251,6 +333,9 @@ export default function InterviewScreen() {
      PROCESS ANSWER — evaluate + generate next question
   ════════════════════════════════════════════════════════════════ */
   const processAnswer = useCallback(async (rawAnswer) => {
+    if (isProcessingRef.current) return;
+    isProcessingRef.current = true;
+
     /* Snapshot mutable refs */
     const question    = currentQRef.current;
     const email       = emailRef.current;
@@ -332,7 +417,7 @@ export default function InterviewScreen() {
       speakText(reactionTxt, () => {
         setReaction(null);
 
-        /* ── Ask next question ── */
+      /* ── Ask next question ── */
         const nextQ = (nextQRes.data?.question || '').trim().replace(/\s+/g, ' ');
         currentQRef.current = nextQ;
         setCQ(nextQ);
@@ -353,6 +438,8 @@ export default function InterviewScreen() {
       setIsThinking(false);
       setStatusMsg('Error — please type your answer below.');
       setShowType(true);
+    } finally {
+      isProcessingRef.current = false;
     }
   }, [addMessage, difficulty, tone, maxQuestions, setPhase, speakText, speakClosing]);
 
@@ -419,8 +506,8 @@ export default function InterviewScreen() {
         stopRecordRef.current = doStop;
 
         silenceCheckRef.current = setInterval(() => {
-          if (phaseRef.current !== 'listening') {
-            clearInterval(silenceCheckRef.current);
+          if (phaseRef.current !== 'listening' || isPausedRef.current) {
+            if (phaseRef.current !== 'listening') clearInterval(silenceCheckRef.current);
             return;
           }
 
@@ -551,7 +638,9 @@ export default function InterviewScreen() {
 
     /* Elapsed time counter */
     elapsedTimerRef.current = setInterval(
-      () => setElapsedSec((s) => s + 1), 1000
+      () => {
+        if (!isPausedRef.current) setElapsedSec((s) => s + 1);
+      }, 1000
     );
 
     /* Pre-load speechSynthesis voices (async in Chrome) */
@@ -563,6 +652,10 @@ export default function InterviewScreen() {
     }
 
     const init = async () => {
+      if (!hasStarted) return; // Wait for user to enter full screen
+      if (hasInitializedRef.current) return;
+      hasInitializedRef.current = true;
+
       try {
         // 0. Route Guard & Session Start
         const existingSession = sessionStorage.getItem('activeSessionId');
@@ -637,8 +730,11 @@ export default function InterviewScreen() {
       }
     };
 
-    /* Delay slightly so speechSynthesis voices load */
-    const initTimer = setTimeout(init, 600);
+    /* Start init if we have passed the full screen gate */
+    let initTimer;
+    if (hasStarted) {
+      initTimer = setTimeout(init, 600);
+    }
 
     return () => {
       clearTimeout(initTimer);
@@ -652,11 +748,15 @@ export default function InterviewScreen() {
       abortControllerRef.current?.abort();
       unlockInterview();
     };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [hasStarted]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ── Manual controls ──────────────────────────────────────── */
   const handleManualStop = () => {
-    if (isListening && stopRecordRef.current) stopRecordRef.current();
+    if (isListening && stopRecordRef.current) {
+      // Prevent silence detector from triggering concurrently
+      clearInterval(silenceCheckRef.current);
+      stopRecordRef.current();
+    }
   };
 
   const handleTypeSubmit = () => {
@@ -706,9 +806,8 @@ export default function InterviewScreen() {
     phase === 'speaking' || phase === 'greeting' ||
     phase === 'reacting' || phase === 'closing';
 
-  /* ════════════════════════════════════════════════════════════ */
   return (
-    <div className="interview-page" style={{ position: 'relative' }}>
+    <div className="interview-page" style={{ position: 'relative', height: '100vh', overflow: 'hidden' }}>
       
       {/* Network Failure Overlay */}
       {connectionState === 'failed' && (
@@ -728,20 +827,105 @@ export default function InterviewScreen() {
         </div>
       )}
 
+      {/* Monitor Alerts Overlay */}
+      <div style={{ position: 'fixed', top: '1rem', left: '50%', transform: 'translateX(-50%)', zIndex: 99998, display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+        {alerts.map(alert => (
+          <div key={alert.id} style={{
+            background: alert.type === 'error' ? 'var(--danger-color, #ef4444)' : 'var(--warning)',
+            color: '#fff', padding: '0.75rem 1.5rem', borderRadius: '8px',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.15)', fontWeight: 'bold', textAlign: 'center'
+          }}>
+            ⚠️ {alert.message}
+          </div>
+        ))}
+      </div>
+      {/* Pre-Interview Full Screen Enforcer */}
+      {!hasStarted && (
+        <div style={{
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+          background: 'var(--bg-primary)',
+          zIndex: 100000, display: 'flex', alignItems: 'center', justifyContent: 'center'
+        }}>
+          <div className="card text-center" style={{ padding: '4rem 3rem', maxWidth: '600px' }}>
+            <div style={{ fontSize: '3rem', marginBottom: '1rem' }}>🖥️</div>
+            <h2 style={{ color: 'var(--text-heading)' }}>Immersive Mode Required</h2>
+            <p style={{ color: 'var(--text-secondary)', margin: '1rem 0 2rem', lineHeight: '1.6' }}>
+              To ensure a distraction-free environment, this interview is conducted entirely in full screen. Please click below to begin.
+            </p>
+            {fullscreenError && (
+              <p style={{ color: 'var(--danger-color, #ef4444)', margin: '1rem 0', fontWeight: 'bold' }}>
+                {fullscreenError}
+              </p>
+            )}
+            <button 
+              className="btn btn-primary" 
+              style={{ fontSize: '1.1rem', padding: '1rem 2rem' }}
+              onClick={async () => {
+                try {
+                  setFullscreenError('');
+                  await document.documentElement.requestFullscreen();
+                  setHasStarted(true);
+                } catch (e) {
+                  setFullscreenError("Full Screen Mode is required to continue the interview.");
+                }
+              }}
+            >
+              Enter Full Screen & Start Interview
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Full Screen Warning Overlay (During Interview) */}
+      {hasStarted && !monitorStatus.fullScreen && (
+        <div style={{
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+          background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(12px)',
+          zIndex: 100000, display: 'flex', alignItems: 'center', justifyContent: 'center'
+        }}>
+          <div className="card text-center" style={{ padding: '4rem 3rem', border: '1px solid var(--warning)' }}>
+            <h2 style={{ color: 'var(--warning)', fontSize: '2rem' }}>Interview Paused</h2>
+            <p style={{ color: 'var(--text-secondary)', margin: '1.5rem 0 2.5rem', fontSize: '1.1rem' }}>
+              You have exited Full Screen Mode.<br/>For the best interview experience, please return to Full Screen to resume.
+            </p>
+            {fullscreenError && (
+              <p style={{ color: 'var(--danger-color, #ef4444)', margin: '0 0 1.5rem 0', fontWeight: 'bold' }}>
+                {fullscreenError}
+              </p>
+            )}
+            <button 
+              className="btn btn-primary" 
+              style={{ fontSize: '1.1rem', padding: '1rem 2rem' }}
+              onClick={async () => {
+                try {
+                  setFullscreenError('');
+                  await document.documentElement.requestFullscreen();
+                } catch (e) {
+                  setFullscreenError("Full Screen Mode is required to continue the interview.");
+                }
+              }}
+            >
+              Return to Full Screen
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ── Top timer bar ─────────────────────────────────────── */}
       <InterviewTimer
         elapsedSeconds={elapsedSeconds}
         questionNumber={questionsCount + 1}
         maxQuestions={maxQuestions}
         onExitClick={() => setShowExitModal(true)}
+        connectionState={connectionState}
       />
 
-      {/* ── Main two-column grid ──────────────────────────────── */}
-      <div className="interview-grid">
-
-        {/* ════════ LEFT — AI Interviewer ════════ */}
-        <div className="interview-col ai-col">
-          {/* Avatar */}
+      {/* ── Main Interview Area ──────────────────────────────── */}
+      <div style={{ display: 'flex', gap: '2rem', padding: '2rem', height: 'calc(100vh - 80px)', background: 'var(--bg-primary)' }}>
+        
+        {/* ════════ MAIN — AI Interviewer ════════ */}
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', background: 'var(--bg-secondary)', borderRadius: '16px', border: '1px solid var(--border-color)', position: 'relative', overflow: 'hidden' }}>
+          
           <AvatarInterviewer
             isSpeaking={avatarIsSpeaking && isSpeaking}
             isListening={phase === 'listening'}
@@ -751,51 +935,64 @@ export default function InterviewScreen() {
             interviewerTitle="Senior Software Engineer"
           />
 
-          {/* AI Voice Waveform */}
           <VoiceWaveform
             active={avatarIsSpeaking && isSpeaking}
             color="var(--accent-primary)"
             label="Sarah Speaking"
           />
 
-          {/* Speech bubble showing current question */}
-          {currentQuestion && phase !== 'init' && phase !== 'greeting' && (
-            <div className="speech-bubble">
-              <div className="speech-bubble-arrow" />
-              <p className="speech-bubble-text">"{currentQuestion}"</p>
+          {/* Large Focused Question Display */}
+          {(currentQuestion || displayedAIString) && phase !== 'init' && phase !== 'greeting' && (
+            <div style={{
+              marginTop: '2rem',
+              background: 'rgba(0,0,0,0.3)',
+              borderRadius: '16px',
+              padding: '2rem',
+              maxWidth: '800px',
+              width: '100%',
+              textAlign: 'left',
+              animation: 'fadeIn 0.5s ease-out',
+            }}>
+              <p style={{
+                fontSize: '28px',
+                lineHeight: '1.5',
+                color: 'var(--text-primary)',
+                margin: 0,
+                fontWeight: '500',
+              }}>
+                {avatarIsSpeaking ? displayedAIString : currentQuestion}
+                {avatarIsSpeaking && <span style={{ animation: 'blink 1s infinite' }}>|</span>}
+              </p>
             </div>
           )}
         </div>
 
-        {/* ════════ RIGHT — Candidate ════════ */}
-        <div className="interview-col candidate-col">
-          {/* Webcam */}
-          <div className={`webcam-card ${webcamGlow}`}>
+        {/* ════════ SIDEBAR — Candidate ════════ */}
+        <div style={{ width: '300px', display: 'flex', flexDirection: 'column', gap: '1rem', overflowY: 'auto', paddingRight: '0.5rem' }}>
+          
+          {/* Webcam Card */}
+          <div className={`webcam-card ${webcamGlow}`} style={{ position: 'relative', minHeight: '225px', borderRadius: '16px', overflow: 'hidden', border: '2px solid var(--border-color)', background: '#000' }}>
             <Webcam
               audio={false}
               ref={webcamRef}
               screenshotFormat="image/jpeg"
-              style={{
-                width: '100%',
-                height: '100%',
-                objectFit: 'cover',
-                borderRadius: '12px',
-                display: 'block',
-              }}
+              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
             />
-
-            {/* REC badge */}
             {phase === 'listening' && (
-              <div className="rec-badge">
-                <span className="rec-dot" /> REC
+              <div className="rec-badge" style={{ position: 'absolute', top: '10px', right: '10px', background: 'rgba(0,0,0,0.6)', padding: '0.2rem 0.5rem', borderRadius: '4px', fontSize: '0.8rem', color: 'var(--danger-color)', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <span className="rec-dot" style={{ width: '8px', height: '8px', background: 'var(--danger-color)', borderRadius: '50%', animation: 'blink 1s infinite' }} /> REC
               </div>
             )}
-
-            {/* Candidate label */}
-            <div className="candidate-label-chip">{candidateName}</div>
+            {!monitorStatus.faceDetected && (
+              <div style={{ position: 'absolute', bottom: '10px', left: '10px', right: '10px', background: 'rgba(239,68,68,0.9)', color: '#fff', fontSize: '0.85rem', padding: '0.5rem', borderRadius: '8px', textAlign: 'center', fontWeight: 'bold' }}>
+                Please remain visible to the camera.
+              </div>
+            )}
+            <div className="candidate-label-chip" style={{ position: 'absolute', bottom: '10px', left: '10px', background: 'rgba(0,0,0,0.6)', padding: '0.2rem 0.6rem', borderRadius: '4px', fontSize: '0.8rem', color: '#fff' }}>
+              {candidateName}
+            </div>
           </div>
 
-          {/* User Voice Waveform */}
           <VoiceWaveform
             active={phase === 'listening'}
             color="var(--success)"
@@ -803,23 +1000,34 @@ export default function InterviewScreen() {
             analyser={analyserRef.current}
           />
 
-          {/* Status message */}
-          {(statusMsg || connectionState === 'reconnecting') && (
-            <div className="status-message-bar">
-              <span
-                className="status-dot"
-                style={{
-                  background:
-                    connectionState === 'reconnecting' ? 'var(--warning)' :
-                    phase === 'listening'    ? 'var(--success)' :
-                    phase === 'transcribing' ? '#8b5cf6'        :
-                    phase === 'thinking'     ? 'var(--warning)' :
-                    'var(--accent-primary)',
-                }}
-              />
-              {connectionState === 'reconnecting' ? '● Reconnecting...' : statusMsg}
-            </div>
-          )}
+          {/* System Status Indicators */}
+          <div style={{ background: 'var(--bg-secondary)', padding: '1rem', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
+             <h4 style={{ margin: '0 0 0.5rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem', textTransform: 'uppercase' }}>System Status</h4>
+             <StatusIndicator active={true} label="Camera Connected" />
+             <StatusIndicator active={monitorStatus.micActive} label="Microphone Active" />
+             <StatusIndicator active={monitorStatus.faceDetected} label="Face Detected" />
+             <StatusIndicator active={monitorStatus.networkStable} label="Network Stable" />
+          </div>
+
+          {/* Interview State */}
+          <div style={{ background: 'var(--bg-secondary)', padding: '1rem', borderRadius: '12px', border: '1px solid var(--border-color)' }}>
+             <h4 style={{ margin: '0 0 0.5rem 0', color: 'var(--text-secondary)', fontSize: '0.9rem', textTransform: 'uppercase' }}>Interview State</h4>
+             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '1.1rem', fontWeight: '600' }}>
+                <span style={{
+                  display: 'inline-block', width: '10px', height: '10px', borderRadius: '50%',
+                  background: phase === 'listening' ? 'var(--success)' :
+                              phase === 'transcribing' ? '#8b5cf6' :
+                              phase === 'thinking' ? 'var(--warning)' :
+                              'var(--accent-primary)'
+                }} />
+                {phase === 'speaking' || phase === 'greeting' || phase === 'reacting' ? 'AI SPEAKING' :
+                 phase === 'listening' ? 'LISTENING' :
+                 phase === 'thinking' || phase === 'transcribing' ? 'ANALYZING' : 'PREPARING'}
+             </div>
+             <p style={{ margin: '0.5rem 0 0 0', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
+                {statusMsg}
+             </p>
+          </div>
 
           {/* Mic error banner */}
           {micError && (
@@ -876,18 +1084,25 @@ export default function InterviewScreen() {
         </div>
       </div>
 
-      {/* ── Live Transcript ───────────────────────────────────── */}
-      <LiveTranscript
-        messages={transcript}
-        isTranscribing={phase === 'transcribing'}
-      />
-
       {/* ── Exit Confirmation Modal ────────────────────────────── */}
       <ExitInterviewModal
         isOpen={showExitModal}
         onCancel={() => setShowExitModal(false)}
         onConfirm={handleExitConfirm}
       />
+    </div>
+  );
+}
+
+function StatusIndicator({ active, label }) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem' }}>
+      <span style={{
+        display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%',
+        background: active ? 'var(--success)' : 'var(--danger-color, #ef4444)',
+        boxShadow: active ? '0 0 8px var(--success)' : 'none'
+      }} />
+      <span style={{ color: active ? 'var(--text-primary)' : 'var(--text-secondary)' }}>{label}</span>
     </div>
   );
 }
